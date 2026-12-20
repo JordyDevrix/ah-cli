@@ -141,7 +141,7 @@ fn full_screen<T>(f: impl FnOnce() -> T) -> Result<T, Exit> {
 
 pub fn search(a: SearchArgs) -> CmdResult {
     let q = a.query.join(" ");
-    if q.is_empty() && a.category.is_none() && !a.bonus {
+    if q.is_empty() && a.category.is_none() && !a.bonus && (a.json || !interactive()) {
         return Err(fail("Give a search term, a --category or --bonus."));
     }
     let props = a.diet.properties();
@@ -172,11 +172,12 @@ pub fn search(a: SearchArgs) -> CmdResult {
     if !interactive() {
         return print_page(&mut pages, &title, a.page - 1);
     }
+    let filters = label[1..].join(" · "); // the query itself is in the search bar
     let rows = tui::list_rows();
     let start = (a.page - 1) * a.size / rows;
     full_screen(|| {
         let pages = Pages::search(params.clone(), a.sort, rows);
-        tui::List::new(title, pages, tui::Mode::Products { search: Some((params, a.sort)) }).starting_at(start).run();
+        tui::List::new(filters, pages, tui::Mode::Products { search: Some((params, a.sort)) }).starting_at(start).run();
     })
 }
 
@@ -188,10 +189,15 @@ pub fn product(id: u64, open_web: bool, as_json: bool) -> CmdResult {
         println!("{}", serde_json::to_string_pretty(&p).unwrap());
         return Ok(());
     }
-    print!("{}", ui::product_panel(&p));
     if open_web {
         let _ = open::that(api::web_url(id));
     }
+    if !interactive() {
+        print!("{}", ui::product_panel(&p));
+        return Ok(());
+    }
+    full_screen(|| tui::show_product(&p))?;
+    print!("{}", ui::product_panel(&p));
     Ok(())
 }
 

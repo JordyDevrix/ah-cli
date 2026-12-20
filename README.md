@@ -36,7 +36,7 @@ bonus, cart · `src/login.rs` · `src/complete.rs` shell completion · `src/shel
 
 ```sh
 ah                                  # interactive shell: Tab-completion, history, cart status bar
-ah search hagelslag                 # (alias: ah s) results you browse with the arrow keys (see below)
+ah search hagelslag                 # (alias: ah s) live search with a search bar; arrow keys, + to add (see below)
 ah search kaas --bonus --sort price # sort: relevance | price | price-desc | unit-price | name
 ah search pindakaas --vegan -n 20   # also --organic, --vegetarian, -c <category id>
 ah product 1607                     # product details (--open for ah.nl, --json for raw)
@@ -59,18 +59,25 @@ ah cart open                        # open ah.nl to check out
 ah help cart add                    # help for any command (or: ah cart add --help)
 ```
 
-In a terminal, search results, offers, the cart and `--pick` open a full-screen list:
+In a terminal, search results, offers, the cart, product pages and `--pick` open full-screen.
+
+`ah search` has a search bar at the top: just type, and the results update when you pause
+(`ah search` without a term starts with an empty bar). Filters such as `--bonus`, `--vegan` or `--sort`
+stay on while you type.
 
 | Key | |
 |---|---|
-| ↑ ↓ (or j k) | select a row; continues onto the next or previous page |
+| ↑ ↓ | select a row; continues onto the next or previous page |
 | ← → / PgUp PgDn | previous / next page (Home, End: first, last) |
-| Enter | product details (offers: the offer's products; `--pick`: choose) |
-| a | add the selected product to the cart (cart: add by name) |
-| + − / d | cart: one more / one less / remove |
+| Enter | product page (offers: the offer's products; `--pick`: choose) |
+| + / − | add one of the selected product to your cart / take one out (also while typing a search) |
+| a | add to cart (in the cart: add something by name) |
+| d | cart: remove the item |
 | o | open on ah.nl |
-| / | new search |
+| Tab | search: switch between the search bar and the list keys (`/` also goes back to the bar) |
 | q / Esc | back or quit |
+
+The product page (Enter, or `ah product <id>`) takes + / a, − and o too, and shows how many are in your cart.
 
 Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the commands just print one page.
 
