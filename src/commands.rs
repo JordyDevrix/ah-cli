@@ -8,14 +8,17 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::api::{self, SearchParams};
-use crate::shell::{clear_screen, interactive, prompt};
+use crate::shell::{interactive, prompt};
 use crate::ui::{self, BLUE, BOLD, DIM, GREEN, c};
-use crate::{BonusArgs, CmdResult, Exit, SearchArgs, Sort, complete, fail};
+use crate::{BonusArgs, CmdResult, Exit, SearchArgs, Sort, complete, fail, tui};
 
 const SORT_LIMIT: u64 = 1000; // client-side sorting over at most this many results
 const SORT_CHUNK: u64 = 200; // the price subgraph fails on very large pages
 
 pub fn spinner(msg: &str) -> ProgressBar {
+    if crate::tui::active() {
+        return ProgressBar::hidden();
+    }
     let pb = ProgressBar::new_spinner();
     pb.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}").unwrap());
     pb.set_message(msg.to_string());
@@ -114,107 +117,24 @@ impl Pages {
     }
 }
 
-fn pick_index<'a>(arg: &str, items: &'a [Value], offset: u64) -> Option<&'a Value> {
-    let i: u64 = arg.parse().ok()?;
-    let i = i.checked_sub(1 + offset)?;
-    items.get(i as usize)
-}
-
-const PAGER_HINTS: &str = "n/Enter next · p prev · 3 details · a 3 [qty] add to cart · o 3 open web · /text new search · q quit";
-
-pub enum BrowseEnd {
-    Quit,
-    NewSearch(String),
-}
-
-fn add_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:(?:a|add)\s+|\+)(\d+)(?:\s+(\d+))?$").unwrap())
-}
-
-pub fn browse(pages: &mut Pages, title: &str, start: u64, allow_new_search: bool) -> Result<BrowseEnd, Exit> {
-    let mut page = start;
-    let mut first = true;
-    loop {
-        let items = match pages.page(page) {
-            Ok(i) => i,
-            Err(e) => {
-                ui::error(&e.to_string());
-                return if first { Err(Exit(1)) } else { Ok(BrowseEnd::Quit) };
-            }
-        };
-        if !first && interactive() {
-            clear_screen();
-        }
-        first = false;
-        let offset = page * pages.size;
-        let caption = format!("page {}/{} · {} results", page + 1, pages.pages, pages.total);
-        if items.is_empty() {
-            print!("{}", ui::panel(&[c("No products found.", DIM)], Some(title)));
-        } else {
-            print!("{}", ui::product_table(&items, offset as usize + 1, Some(title), Some(&caption)));
-        }
-        if !interactive() {
-            return Ok(BrowseEnd::Quit);
-        }
-        let mut showing_detail = false;
-        loop {
-            let Some(cmd) = prompt(PAGER_HINTS) else { return Ok(BrowseEnd::Quit) };
-            if matches!(cmd.to_lowercase().as_str(), "q" | "quit" | "exit") {
-                return Ok(BrowseEnd::Quit);
-            }
-            if cmd.is_empty() && showing_detail {
-                break; // back to the list
-            }
-            showing_detail = false;
-            if matches!(cmd.as_str(), "" | "n" | "next" | "j") {
-                if page + 1 < pages.pages {
-                    page += 1;
-                    break;
-                }
-                ui::info("This is the last page.");
-                continue;
-            }
-            if matches!(cmd.as_str(), "p" | "prev" | "k") {
-                if page > 0 {
-                    page -= 1;
-                    break;
-                }
-                ui::info("This is the first page.");
-                continue;
-            }
-            if let Some(q) = cmd.strip_prefix('/') {
-                if allow_new_search && !q.trim().is_empty() {
-                    return Ok(BrowseEnd::NewSearch(q.trim().to_string()));
-                }
-                continue;
-            }
-            if let Some(m) = add_re().captures(&cmd) {
-                match pick_index(&m[1], &items, offset) {
-                    Some(p) => {
-                        let qty = m.get(2).and_then(|q| q.as_str().parse().ok()).unwrap_or(1);
-                        let _ = add_to_cart(&[(p.clone(), qty)]);
-                    }
-                    None => ui::warn("Pick a number from the list."),
-                }
-                continue;
-            }
-            if let Some(n) = cmd.strip_prefix("o ").or(cmd.strip_prefix("open ")) {
-                if let Some(p) = pick_index(n.trim(), &items, offset) {
-                    let _ = open::that(api::web_url(api::id(p)));
-                }
-                continue;
-            }
-            if let Some(p) = pick_index(&cmd, &items, offset) {
-                let full = with_spinner("Loading…", || api::product(api::id(p))).unwrap_or_else(|| p.clone());
-                print!("{}", ui::product_panel(&full));
-                println!("{}", c("Enter: back to the list", DIM));
-                showing_detail = true;
-                continue;
-            }
-            ui::warn(&format!("Unknown input. {PAGER_HINTS}"));
-        }
+/// Print one page of products, for pipes and scripts (interactive terminals get the full-screen list).
+fn print_page(pages: &mut Pages, title: &str, page: u64) -> CmdResult {
+    let items = pages.page(page)?;
+    let caption = format!("page {}/{} · {} results", page + 1, pages.pages, pages.total);
+    if items.is_empty() {
+        print!("{}", ui::panel(&[c("No products found.", DIM)], Some(title)));
+    } else {
+        print!("{}", ui::product_table(&items, (page * pages.size) as usize + 1, Some(title), Some(&caption)));
     }
+    Ok(())
+}
+
+/// Full-screen view for as long as `f` runs.
+fn full_screen<T>(f: impl FnOnce() -> T) -> Result<T, Exit> {
+    let screen = tui::Screen::enter().map_err(|e| fail(&format!("Can't use the terminal: {e}")))?;
+    let out = f();
+    drop(screen);
+    Ok(out)
 }
 
 // ------------------------------------------------------------------------- search / product
@@ -248,18 +168,16 @@ pub fn search(a: SearchArgs) -> CmdResult {
     if a.sort != Sort::Relevance {
         label.push(format!("sorted by {}", clap::ValueEnum::to_possible_value(&a.sort).unwrap().get_name()));
     }
-    let mut title = format!("Search: {}", label.join(" · "));
-    let mut start = a.page - 1;
-    loop {
-        match browse(&mut pages, &title, start, true)? {
-            BrowseEnd::Quit => return Ok(()),
-            BrowseEnd::NewSearch(text) => {
-                title = format!("Search: “{text}”");
-                pages = Pages::search(SearchParams { query: text, ..params.clone() }, a.sort, a.size);
-                start = 0;
-            }
-        }
+    let title = format!("Search: {}", label.join(" · "));
+    if !interactive() {
+        return print_page(&mut pages, &title, a.page - 1);
     }
+    let rows = tui::list_rows();
+    let start = (a.page - 1) * a.size / rows;
+    full_screen(|| {
+        let pages = Pages::search(params.clone(), a.sort, rows);
+        tui::List::new(title, pages, tui::Mode::Products { search: Some((params, a.sort)) }).starting_at(start).run();
+    })
 }
 
 pub fn product(id: u64, open_web: bool, as_json: bool) -> CmdResult {
@@ -340,69 +258,15 @@ pub fn bonus(a: BonusArgs) -> CmdResult {
         println!("{}", serde_json::to_string_pretty(&segs).unwrap());
         return Ok(());
     }
-    let size = a.size;
-    let total = segs.len() as u64;
-    let npages = total.div_ceil(size).max(1);
-    let mut page = 0u64;
-    let mut first = true;
-    let hints = "n/Enter next · p prev · 3 show products · a 3 add first product · q quit";
-    loop {
-        let items: Vec<Value> = segs.iter().skip((page * size) as usize).take(size as usize).cloned().collect();
-        let caption = format!("page {}/{npages} · {total} offers", page + 1);
-        if !first && interactive() {
-            clear_screen();
-        }
-        first = false;
-        print!("{}", ui::segment_table(&items, (page * size) as usize + 1, Some(&caption)));
-        if !interactive() {
-            return Ok(());
-        }
-        loop {
-            let Some(cmd) = prompt(hints) else { return Ok(()) };
-            match cmd.as_str() {
-                "q" | "quit" => return Ok(()),
-                "" | "n" if page + 1 < npages => {
-                    page += 1;
-                    break;
-                }
-                "p" if page > 0 => {
-                    page -= 1;
-                    break;
-                }
-                "" | "n" | "p" => {
-                    ui::info("No more pages that way.");
-                    continue;
-                }
-                _ => {}
-            }
-            let parts: Vec<&str> = cmd.split_whitespace().collect();
-            let adding = matches!(parts[0], "a" | "add") && parts.len() > 1;
-            let Some(seg) = pick_index(if adding { parts[1] } else { parts[0] }, &items, page * size) else {
-                ui::warn("Pick a number from the list.");
-                continue;
-            };
-            let ids: Vec<u64> = seg["productIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-            let prods = match with_spinner("Loading products…", || api::products(&ids)) {
-                Ok(p) => p,
-                Err(e) => {
-                    ui::error(&e.to_string());
-                    continue;
-                }
-            };
-            if adding {
-                match prods.iter().find(|p| api::orderable(p)) {
-                    Some(p) => {
-                        let _ = add_to_cart(&[(p.clone(), 1)]);
-                    }
-                    None => ui::warn("No orderable products in this offer."),
-                }
-                continue;
-            }
-            let mut sub = Pages::list(prods, 10);
-            browse(&mut sub, seg["title"].as_str().unwrap_or("Offer"), 0, false)?;
-            print!("{}", ui::segment_table(&items, (page * size) as usize + 1, Some(&caption)));
-        }
+    if !interactive() {
+        let items: Vec<Value> = segs.iter().take(a.size as usize).cloned().collect();
+        let caption = format!("page 1/{} · {} offers", (segs.len() as u64).div_ceil(a.size).max(1), segs.len());
+        print!("{}", ui::segment_table(&items, 1, Some(&caption)));
+        return Ok(());
     }
+    full_screen(|| {
+        tui::List::new("Bonus offers this week", Pages::list(segs, tui::list_rows()), tui::Mode::Offers).run();
+    })
 }
 
 // ------------------------------------------------------------------------- cart
@@ -413,7 +277,8 @@ pub fn warn_anonymous() {
     }
 }
 
-pub fn add_to_cart(entries: &[(Value, i64)]) -> Result<Value, Exit> {
+/// Add products to the cart; returns the new cart and a line per product (plus a totals line).
+pub fn add_lines(entries: &[(Value, i64)]) -> api::Result<(Value, Vec<String>)> {
     let items: Vec<(u64, i64)> = entries.iter().map(|(p, q)| (api::id(p), *q)).collect();
     let b = api::basket_add(&items)?;
     let in_cart: Vec<(u64, i64)> = b["items"]
@@ -422,10 +287,11 @@ pub fn add_to_cart(entries: &[(Value, i64)]) -> Result<Value, Exit> {
         .flatten()
         .map(|i| (i["id"].as_u64().unwrap_or(0), i["quantity"].as_i64().unwrap_or(0)))
         .collect();
+    let mut lines = vec![];
     for (p, q) in entries {
         let id = api::id(p);
         match in_cart.iter().find(|(i, _)| *i == id) {
-            None => ui::error(&format!("{} was not added (not available?)", api::title(p))),
+            None => lines.push(c(format!("✗ {} was not added (not available?)", api::title(p)), ui::RED)),
             Some((_, n)) => {
                 let mut line = format!("{} Added {q}× {}  {}", c("✓", GREEN), c(api::title(p), BOLD), ui::price_text(p));
                 let deal = ui::deal_badge(p);
@@ -433,17 +299,25 @@ pub fn add_to_cart(entries: &[(Value, i64)]) -> Result<Value, Exit> {
                     line += &format!("  {deal}");
                 }
                 line += &c(format!("  ({n} in cart)"), DIM);
-                println!("{line}");
+                lines.push(line);
             }
         }
     }
     let s = &b["summary"];
-    println!(
+    lines.push(format!(
         "{} {} items · {}",
         c("Cart:", DIM),
         s["quantity"].as_i64().unwrap_or(0),
         c(ui::euro(s["price"]["totalPrice"]["amount"].as_f64()), BOLD)
-    );
+    ));
+    Ok((b, lines))
+}
+
+pub fn add_to_cart(entries: &[(Value, i64)]) -> Result<Value, Exit> {
+    let (b, lines) = add_lines(entries)?;
+    for l in lines {
+        println!("{l}");
+    }
     Ok(b)
 }
 
@@ -458,29 +332,17 @@ fn multipack_re() -> &'static Regex {
 }
 
 /// AH's relevance order is noisy (and worse with the bonus filter), so merge both and re-rank.
-fn resolve(text: &str, bonus: bool, pick: bool, props: &[&'static str]) -> Option<Value> {
+/// The best orderable product for a text (or a product id), plus the ranked candidates.
+/// `bonus` prefers products with a discount.
+pub fn best_match(text: &str, bonus: bool, props: &[&'static str]) -> api::Result<Option<(Value, Vec<Value>)>> {
     if let Ok(id) = text.parse::<u64>() {
-        let p = api::product(id);
-        if p.is_none() {
-            ui::error(&format!("No product with id {id}"));
-        }
-        return p;
+        return Ok(api::product(id).map(|p| (p.clone(), vec![p])));
     }
     let base = SearchParams { query: text.to_string(), bonus: false, category: None, properties: props.to_vec() };
-    let fetched = with_spinner(&format!("Finding “{text}”…"), || -> api::Result<Vec<Value>> {
-        let mut r = api::search(&base, 0, 30)?.products;
-        if bonus {
-            r.extend(api::search(&SearchParams { bonus: true, ..base.clone() }, 0, 30)?.products);
-        }
-        Ok(r)
-    });
-    let results = match fetched {
-        Ok(r) => r,
-        Err(e) => {
-            ui::error(&e.to_string());
-            return None;
-        }
-    };
+    let mut results = api::search(&base, 0, 30)?.products;
+    if bonus {
+        results.extend(api::search(&SearchParams { bonus: true, ..base.clone() }, 0, 30)?.products);
+    }
     let mut seen = std::collections::HashSet::new();
     let mut cands: Vec<Value> = results.into_iter().filter(|p| api::orderable(p) && seen.insert(api::id(p))).collect();
     let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
@@ -499,30 +361,33 @@ fn resolve(text: &str, bonus: bool, pick: bool, props: &[&'static str]) -> Optio
         (if bonus { api::is_deal(p) } else { true }, matched, !multipack)
     };
     cands.sort_by_key(|p| std::cmp::Reverse(score(p))); // stable: keeps AH's order within ties
-    if cands.is_empty() {
-        ui::error(&format!("No orderable products found for “{text}”{}.", if bonus { " with a discount" } else { "" }));
-        return None;
-    }
-    if bonus && !api::is_deal(&cands[0]) {
-        ui::warn(&format!("No discounted product found for “{text}”; using the best regular match."));
-    }
-    if !pick || !interactive() {
-        return Some(cands.swap_remove(0));
-    }
-    cands.truncate(20);
-    print!("{}", ui::product_table(&cands, 1, Some(&format!("Pick one for “{text}”")), None));
-    loop {
-        let a = prompt("number pick · Enter best match · s skip")?;
-        if a == "s" {
+    Ok(cands.first().cloned().map(|best| (best, cands)))
+}
+
+fn resolve(text: &str, bonus: bool, pick: bool, props: &[&'static str]) -> Option<Value> {
+    let found = match with_spinner(&format!("Finding “{text}”…"), || best_match(text, bonus, props)) {
+        Ok(f) => f,
+        Err(e) => {
+            ui::error(&e.to_string());
             return None;
         }
-        if a.is_empty() {
-            return Some(cands.swap_remove(0));
+    };
+    let Some((best, mut cands)) = found else {
+        if text.parse::<u64>().is_ok() {
+            ui::error(&format!("No product with id {text}"));
+        } else {
+            ui::error(&format!("No orderable products found for “{text}”{}.", if bonus { " with a discount" } else { "" }));
         }
-        if let Some(p) = pick_index(&a, &cands, 0) {
-            return Some(p.clone());
-        }
+        return None;
+    };
+    if bonus && !api::is_deal(&best) {
+        ui::warn(&format!("No discounted product found for “{text}”; using the best regular match."));
     }
+    if !pick || !interactive() || cands.len() < 2 {
+        return Some(best);
+    }
+    cands.truncate(30);
+    tui::pick(&format!("Pick one for “{text}”  (Enter: choose · q: skip)"), cands)
 }
 
 pub fn cart_add(items: &str, quantity: i64, bonus: bool, pick: bool, props: &[&'static str]) -> Result<Value, Exit> {
@@ -587,53 +452,20 @@ pub fn cart_show(as_json: bool) -> CmdResult {
         return Ok(());
     }
     warn_anonymous();
-    print!("{}", ui::cart_view(&b));
-    if interactive() {
-        cart_interactive(b);
+    if !interactive() {
+        print!("{}", ui::cart_view(&b));
+        return Ok(());
+    }
+    let title = if api::is_logged_in() { "Your cart" } else { "Cart (anonymous: run ah login to use your own)" };
+    full_screen(|| {
+        let items = cart_items(&b);
+        tui::List::new(title, Pages::list(items, tui::cart_rows()), tui::Mode::Cart { basket: b }).run();
+        // leave the final state on the normal screen
+    })?;
+    if let Ok(b) = api::basket() {
+        print!("{}", ui::cart_view(&b));
     }
     Ok(())
-}
-
-fn cart_interactive(mut b: Value) {
-    let hints = "+3/-3 one more/less · 3=5 set qty · d 3 delete · a text add · r refresh · q quit";
-    let step = Regex::new(r"^([+-])\s*(\d+)$").unwrap();
-    let set = Regex::new(r"^(\d+)\s*=\s*(\d+)$").unwrap();
-    let del = Regex::new(r"^(?:d|del|rm)\s+(\d+)$").unwrap();
-    let add = Regex::new(r"^a(?:dd)?\s+(.+)$").unwrap();
-    loop {
-        let Some(cmd) = prompt(hints) else { return };
-        if matches!(cmd.as_str(), "" | "q" | "quit") {
-            return;
-        }
-        let items = cart_items(&b);
-        let row = |s: &str| s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| items.get(i)).cloned();
-        let result: Option<api::Result<Value>> = if let Some(m) = step.captures(&cmd) {
-            row(&m[2]).map(|it| {
-                let q = it["quantity"].as_i64().unwrap_or(0) + if &m[1] == "+" { 1 } else { -1 };
-                api::basket_set(&[(api::id(&it), q.max(0))])
-            })
-        } else if let Some(m) = set.captures(&cmd) {
-            row(&m[1]).map(|it| api::basket_set(&[(api::id(&it), m[2].parse().unwrap_or(0))]))
-        } else if let Some(m) = del.captures(&cmd) {
-            row(&m[1]).map(|it| api::basket_set(&[(api::id(&it), 0)]))
-        } else if let Some(m) = add.captures(&cmd) {
-            let _ = cart_add(&m[1], 1, false, false, &[]);
-            Some(api::basket())
-        } else if cmd == "r" {
-            Some(api::basket())
-        } else {
-            ui::warn("Unknown input.");
-            continue;
-        };
-        match result {
-            None => ui::warn("No such row."),
-            Some(Err(e)) => ui::error(&e.to_string()),
-            Some(Ok(nb)) => {
-                b = nb;
-                print!("{}", ui::cart_view(&b));
-            }
-        }
-    }
 }
 
 pub fn cart_remove(target: &str, quantity: Option<i64>) -> CmdResult {

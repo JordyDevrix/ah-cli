@@ -5,6 +5,7 @@ mod commands;
 mod complete;
 mod login;
 mod shell;
+mod tui;
 mod ui;
 
 use clap::builder::styling::{Ansi256Color, AnsiColor, Color, Style, Styles};

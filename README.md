@@ -36,7 +36,7 @@ bonus, cart · `src/login.rs` · `src/complete.rs` shell completion · `src/shel
 
 ```sh
 ah                                  # interactive shell: Tab-completion, history, cart status bar
-ah search hagelslag                 # (alias: ah s) paged results; type a number for details, `a 3` to add, n/p to page
+ah search hagelslag                 # (alias: ah s) results you browse with the arrow keys (see below)
 ah search kaas --bonus --sort price # sort: relevance | price | price-desc | unit-price | name
 ah search pindakaas --vegan -n 20   # also --organic, --vegetarian, -c <category id>
 ah product 1607                     # product details (--open for ah.nl, --json for raw)
@@ -47,7 +47,7 @@ ah suggest hagel                    # search suggestions
 ah login                            # log in with your AH account (your own cart)
 ah whoami / ah logout
 
-ah cart                             # show cart; interactive: +2 / -2 / 2=5 / d 2 / a <text>
+ah cart                             # your cart, editable with the keyboard
 ah cart add brood --bonus           # picks the best match (with a discount)
 ah cart add 2x melk, kaas, hagelslag x3, 1607
 ah cart add brood --pick            # choose from the results yourself
@@ -59,7 +59,22 @@ ah cart open                        # open ah.nl to check out
 ah help cart add                    # help for any command (or: ah cart add --help)
 ```
 
-Every listing command takes `--json`. Set `AH_NO_INTERACTIVE=1` to disable the interactive prompts, `NO_COLOR=1`
+In a terminal, search results, offers, the cart and `--pick` open a full-screen list:
+
+| Key | |
+|---|---|
+| ↑ ↓ (or j k) | select a row; continues onto the next or previous page |
+| ← → / PgUp PgDn | previous / next page (Home, End: first, last) |
+| Enter | product details (offers: the offer's products; `--pick`: choose) |
+| a | add the selected product to the cart (cart: add by name) |
+| + − / d | cart: one more / one less / remove |
+| o | open on ah.nl |
+| / | new search |
+| q / Esc | back or quit |
+
+Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the commands just print one page.
+
+Every listing command takes `--json`. Set `AH_NO_INTERACTIVE=1` to disable the interactive views, `NO_COLOR=1`
 to disable colours. Short aliases: `s` (search), `b` (bonus), `c` (cart), `c a` (cart add), `c ls`, `c rm`.
 
 ## Login

@@ -284,6 +284,16 @@ pub fn panel(lines: &[String], title: Option<&str>) -> String {
     out
 }
 
+/// A line drawn as the selected row: a background colour across the full width, kept through the
+/// line's own colour resets.
+pub fn highlight(line: &str) -> String {
+    if !color_enabled() {
+        return format!(">{}", line.strip_prefix(' ').unwrap_or(line));
+    }
+    let bg = if truecolor() { "\x1b[48;2;38;52;66m" } else { "\x1b[48;5;236m" };
+    format!("{bg}{}\x1b[K\x1b[0m", line.replace("\x1b[0m", &format!("\x1b[0m{bg}")))
+}
+
 // ------------------------------------------------------------------------- formatting
 
 pub fn euro(amount: Option<f64>) -> String {
@@ -437,6 +447,11 @@ pub fn cart_view(b: &Value) -> String {
     if items.is_empty() {
         return panel(&[c("Your cart is empty.", DIM)], None);
     }
+    cart_table(b, &items, 1)
+}
+
+/// The cart table for some of its items (row numbers start at `start`), followed by the cart's totals.
+pub fn cart_table(b: &Value, items: &[Value], start: usize) -> String {
     let cols = [
         col("#", Align::Right),
         col("Qty", Align::Right),
@@ -454,7 +469,7 @@ pub fn cart_view(b: &Value) -> String {
             let qty = it["quantity"].as_i64().unwrap_or(0);
             let title = if p.is_null() { format!("product {}", it["id"]) } else { api::title(p).to_string() };
             vec![
-                c((i + 1).to_string(), BLUE).into(),
+                c((start + i).to_string(), BLUE).into(),
                 c(qty.to_string(), BOLD).into(),
                 Cell::Plain(title, ""),
                 c(p["salesUnitSize"].as_str().unwrap_or(""), DIM).into(),
@@ -467,7 +482,9 @@ pub fn cart_view(b: &Value) -> String {
     let mut out = table(None, &cols, rows, None);
     let s = &b["summary"];
     let amt = |k: &str| s["price"][k]["amount"].as_f64();
-    let qty = s["quantity"].as_i64().unwrap_or_else(|| items.iter().map(|i| i["quantity"].as_i64().unwrap_or(0)).sum());
+    let qty = s["quantity"].as_i64().unwrap_or_else(|| {
+        b["items"].as_array().into_iter().flatten().map(|i| i["quantity"].as_i64().unwrap_or(0)).sum()
+    });
     let mut totals: Vec<(String, String)> = vec![];
     if amt("discount").unwrap_or(0.0) > 0.0 {
         totals.push(("Before discount".into(), euro(amt("priceBeforeDiscount"))));
