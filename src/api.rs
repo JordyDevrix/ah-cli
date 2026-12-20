@@ -1,0 +1,526 @@
+//! Thin client for the (unofficial) api.ah.nl mobile API: auth, GraphQL and a few REST calls.
+
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
+use serde_json::{Value, json};
+
+pub const API: &str = "https://api.ah.nl";
+pub const CLIENT_ID: &str = "appie";
+pub const LOGIN_URL: &str = "https://login.ah.nl/secure/oauth/authorize?client_id=appie&redirect_uri=appie%3A%2F%2Flogin-exit&response_type=code";
+const USER_AGENT: &str = "Appie/8.22.3";
+
+#[derive(Debug)]
+pub enum ApiError {
+    Auth(String),
+    Other(String),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApiError::Auth(m) | ApiError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+pub type Result<T> = std::result::Result<T, ApiError>;
+
+// ------------------------------------------------------------------------- paths
+
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("ah-cli")
+}
+
+pub fn cache_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("ah-cli")
+}
+
+fn session_file() -> PathBuf {
+    config_dir().join("session.json")
+}
+
+fn anon_file() -> PathBuf {
+    cache_dir().join("anonymous.json")
+}
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        opts.open(&tmp)?.write_all(content.as_bytes())?;
+    }
+    fs::rename(tmp, path)
+}
+
+// ------------------------------------------------------------------------- HTTP
+
+fn http(method: &str, path: &str, payload: Option<&Value>, token: Option<&str>, timeout: f64) -> Result<Value> {
+    let url = if path.starts_with("http") { path.to_string() } else { format!("{API}{path}") };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs_f64(timeout)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let auth = token.map(|t| format!("Bearer {t}"));
+    macro_rules! headers {
+        ($req:expr) => {{
+            let mut r = $req
+                .header("User-Agent", USER_AGENT)
+                .header("x-client-name", "appie-android")
+                .header("x-application", "AHWEBSHOP")
+                .header("Content-Type", "application/json");
+            if let Some(a) = &auth {
+                r = r.header("Authorization", a);
+            }
+            r
+        }};
+    }
+    let res = if method == "GET" {
+        headers!(agent.get(&url)).call()
+    } else {
+        let body = payload.map(|p| p.to_string()).unwrap_or_default();
+        headers!(agent.post(&url)).send(body.as_bytes())
+    };
+    let mut resp = res.map_err(|e| ApiError::Other(format!("Could not reach api.ah.nl: {e}")))?;
+    let status = resp.status().as_u16();
+    let mut bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(100 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| ApiError::Other(format!("Reading response failed: {e}")))?;
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        // the API gzips regardless of Accept-Encoding
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut out)
+            .map_err(|e| ApiError::Other(format!("Bad gzip response: {e}")))?;
+        bytes = out;
+    }
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let msg = || {
+        parsed["message"]
+            .as_str()
+            .or(parsed["detail"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned())
+    };
+    if status == 401 {
+        return Err(ApiError::Auth(msg()));
+    }
+    if status >= 400 {
+        return Err(ApiError::Other(format!("HTTP {status}: {}", msg())));
+    }
+    Ok(parsed)
+}
+
+// ------------------------------------------------------------------------- auth
+
+fn with_expiry(mut data: Value) -> Value {
+    let exp = now() + data["expires_in"].as_f64().unwrap_or(0.0);
+    data["expires_at"] = json!(exp);
+    data
+}
+
+pub fn load_session() -> Option<Value> {
+    let text = fs::read_to_string(session_file()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn is_logged_in() -> bool {
+    load_session().is_some()
+}
+
+pub fn exchange_code(code: &str) -> Result<()> {
+    let data = http("POST", "/mobile-auth/v1/auth/token", Some(&json!({"clientId": CLIENT_ID, "code": code})), None, 20.0)?;
+    if data["access_token"].as_str().is_none() {
+        return Err(ApiError::Auth("Login failed: no token returned".into()));
+    }
+    write_private(&session_file(), &with_expiry(data).to_string()).map_err(|e| ApiError::Other(e.to_string()))
+}
+
+pub fn logout() {
+    let _ = fs::remove_file(session_file());
+}
+
+pub fn extract_code(text: &str) -> Option<String> {
+    let text = text.trim();
+    let re = Regex::new(r"(?:^|[?&\s])code=([^&\s#]+)").unwrap();
+    if let Some(c) = re.captures(text) {
+        return Some(percent_decode(&c[1]));
+    }
+    let bare = Regex::new(r"^[A-Za-z0-9._~\-]{8,}$").unwrap();
+    bare.is_match(text).then(|| text.to_string())
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn refresh(session: &Value) -> Result<Value> {
+    let rt = session["refresh_token"].as_str().unwrap_or_default();
+    let data = http(
+        "POST",
+        "/mobile-auth/v1/auth/token/refresh",
+        Some(&json!({"clientId": CLIENT_ID, "refreshToken": rt})),
+        None,
+        20.0,
+    )
+    .map_err(|e| match e {
+        ApiError::Auth(_) => ApiError::Auth("Your AH session has expired. Run `ah login` again.".into()),
+        other => other,
+    })?;
+    let mut data = with_expiry(data);
+    if data["refresh_token"].is_null() {
+        data["refresh_token"] = json!(rt);
+    }
+    write_private(&session_file(), &data.to_string()).map_err(|e| ApiError::Other(e.to_string()))?;
+    Ok(data)
+}
+
+fn anonymous_token(force: bool) -> Result<String> {
+    if !force {
+        if let Some(d) = fs::read_to_string(anon_file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+            if d["expires_at"].as_f64().unwrap_or(0.0) > now() + 60.0 {
+                if let Some(t) = d["access_token"].as_str() {
+                    return Ok(t.to_string());
+                }
+            }
+        }
+    }
+    let data = with_expiry(http("POST", "/mobile-auth/v1/auth/token/anonymous", Some(&json!({"clientId": CLIENT_ID})), None, 20.0)?);
+    let _ = write_private(&anon_file(), &data.to_string());
+    Ok(data["access_token"].as_str().unwrap_or_default().to_string())
+}
+
+/// The logged-in user's token if there is a session, otherwise an anonymous one.
+pub fn token(force_refresh: bool) -> Result<String> {
+    match load_session() {
+        None => anonymous_token(force_refresh),
+        Some(mut s) => {
+            if force_refresh || s["expires_at"].as_f64().unwrap_or(0.0) < now() + 60.0 {
+                s = refresh(&s)?;
+            }
+            Ok(s["access_token"].as_str().unwrap_or_default().to_string())
+        }
+    }
+}
+
+pub fn authed(method: &str, path: &str, payload: Option<&Value>, timeout: f64) -> Result<Value> {
+    match http(method, path, payload, Some(&token(false)?), timeout) {
+        Err(ApiError::Auth(_)) => http(method, path, payload, Some(&token(true)?), timeout),
+        other => other,
+    }
+}
+
+pub fn gql_timeout(query: &str, variables: Value, timeout: f64) -> Result<Value> {
+    let resp = authed("POST", "/graphql", Some(&json!({"query": query, "variables": variables})), timeout)?;
+    let data = &resp["data"];
+    if let Some(errs) = resp["errors"].as_array() {
+        if !errs.is_empty() && (data.is_null() || data.as_object().is_some_and(|o| o.values().all(Value::is_null))) {
+            let msg: Vec<&str> = errs.iter().map(|e| e["message"].as_str().unwrap_or("?")).collect();
+            return Err(ApiError::Other(msg.join("; ")));
+        }
+    }
+    Ok(data.clone())
+}
+
+pub fn gql(query: &str, variables: Value) -> Result<Value> {
+    gql_timeout(query, variables, 20.0)
+}
+
+// ------------------------------------------------------------------------- queries
+
+const PRODUCT_FIELDS: &str = "
+  id title brand salesUnitSize icons
+  priceV2 {
+    now { amount }
+    was { amount }
+    unitInfo { description price { amount } }
+    discount { description type }
+    promotionLabel { type }
+  }
+  availability { isOrderable availabilityLabel }
+";
+
+fn basket_fields() -> String {
+    format!(
+        "id summary {{ quantity price {{ totalPrice {{ amount }} discount {{ amount }} priceBeforeDiscount {{ amount }} }} }}
+         items {{ id quantity product {{ {PRODUCT_FIELDS} }} }}"
+    )
+}
+
+pub const PROP_ORGANIC: &str = "np_biologisch";
+pub const PROP_VEGETARIAN: &str = "sp_include_dieet_vegetarisch";
+pub const PROP_VEGAN: &str = "sp_include_dieet_veganistisch";
+
+#[derive(Clone, Default)]
+pub struct SearchParams {
+    pub query: String,
+    pub bonus: bool,
+    pub category: Option<u64>,
+    pub properties: Vec<&'static str>,
+}
+
+pub struct SearchPage {
+    pub total: u64,
+    pub total_pages: u64,
+    pub products: Vec<Value>,
+}
+
+pub fn search(p: &SearchParams, page: u64, size: u64) -> Result<SearchPage> {
+    let mut input = json!({"query": p.query, "page": page, "size": size});
+    if p.bonus {
+        input["bonus"] = json!("ALL");
+    }
+    if let Some(c) = p.category {
+        input["taxonomyId"] = json!(c);
+    }
+    if !p.properties.is_empty() {
+        input["properties"] = json!(p.properties.join(","));
+    }
+    let q = format!(
+        "query($i: ProductSearchInput!) {{ productSearch(input: $i) {{ page {{ totalElements totalPages }} products {{ {PRODUCT_FIELDS} }} }} }}"
+    );
+    let d = gql(&q, json!({"i": input}))?;
+    let r = &d["productSearch"];
+    Ok(SearchPage {
+        total: r["page"]["totalElements"].as_u64().unwrap_or(0),
+        total_pages: r["page"]["totalPages"].as_u64().unwrap_or(0),
+        products: r["products"].as_array().cloned().unwrap_or_default(),
+    })
+}
+
+pub fn product(id: u64) -> Option<Value> {
+    let q = format!(
+        "query($id: Int!) {{ product(id: $id) {{ {PRODUCT_FIELDS} category summary highlights
+           taxonomies {{ id name }} imagePack {{ large {{ url }} }} }} }}"
+    );
+    let d = gql(&q, json!({"id": id})).ok()?;
+    let p = d["product"].clone();
+    (!p.is_null()).then_some(p)
+}
+
+pub fn products(ids: &[u64]) -> Result<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = format!("query($i: [ProductsInput!]!) {{ products(productsInput: $i) {{ {PRODUCT_FIELDS} }} }}");
+    let input: Vec<Value> = ids.iter().map(|i| json!({"id": i})).collect();
+    let d = gql(&q, json!({"i": input}))?;
+    Ok(d["products"].as_array().cloned().unwrap_or_default().into_iter().filter(|p| !p.is_null()).collect())
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub fn suggestions(text: &str, timeout: f64) -> Vec<String> {
+    if text.trim().is_empty() {
+        return vec![];
+    }
+    let path = format!("/mobile-services/product/search/v2/suggestions?query={}", urlencode(text));
+    authed("GET", &path, None, timeout)
+        .ok()
+        .and_then(|d| d["suggestions"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| s.as_str().map(str::to_string))
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+    pub count: Option<u64>,
+}
+
+/// Product categories (taxonomy facets), optionally narrowed to those matching a search.
+pub fn categories(query: &str) -> Result<Vec<Category>> {
+    let mut path = "/mobile-services/product/search/v2?size=1&sortOn=RELEVANCE".to_string();
+    if !query.is_empty() {
+        path.push_str(&format!("&query={}", urlencode(query)));
+    }
+    let d = authed("GET", &path, None, 20.0)?;
+    let filters = d["filters"].as_array().cloned().unwrap_or_default();
+    Ok(filters
+        .iter()
+        .find(|f| f["id"] == "taxonomy")
+        .and_then(|f| f["options"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|o| Category {
+            id: o["id"].as_str().map(str::to_string).unwrap_or_else(|| o["id"].to_string()),
+            name: o["label"].as_str().unwrap_or("?").to_string(),
+            count: o["count"].as_u64(),
+        })
+        .collect())
+}
+
+pub fn bonus_categories() -> Result<Vec<Category>> {
+    let d = gql("{ bonusCategories { id title type } }", json!({}))?;
+    Ok(d["bonusCategories"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| Category {
+            id: c["id"].as_str().unwrap_or("?").to_string(),
+            name: c["title"].as_str().unwrap_or("?").to_string(),
+            count: None,
+        })
+        .collect())
+}
+
+pub fn bonus_segments() -> Result<Vec<Value>> {
+    let q = "{ bonusSegments {
+        id title subtitle category productCount productIds storeOnly promotionType segmentType: type
+        price { now { amount } was { amount } }
+        discountLabels { code defaultDescription }
+    } }";
+    Ok(gql(q, json!({}))?["bonusSegments"].as_array().cloned().unwrap_or_default())
+}
+
+pub fn member() -> Option<Value> {
+    let d = gql("{ member { id emailAddress name { first last } } }", json!({})).ok()?;
+    let m = d["member"].clone();
+    (!m.is_null()).then_some(m)
+}
+
+pub fn member_name(m: &Value) -> String {
+    [m["name"]["first"].as_str(), m["name"]["last"].as_str()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn basket() -> Result<Value> {
+    Ok(gql(&format!("{{ basket {{ {} }} }}", basket_fields()), json!({}))?["basket"].clone())
+}
+
+pub fn basket_summary(timeout: f64) -> Result<Value> {
+    let d = gql_timeout("{ basket { summary { quantity price { totalPrice { amount } } } } }", json!({}), timeout)?;
+    Ok(d["basket"]["summary"].clone())
+}
+
+fn basket_mutation(name: &str, items: &[(u64, i64)]) -> Result<Value> {
+    let q = format!(
+        "mutation($i: [BasketMutation!]!) {{ {name}(items: $i) {{ status result {{ {} }} }} }}",
+        basket_fields()
+    );
+    let input: Vec<Value> = items.iter().map(|(id, q)| json!({"id": id, "quantity": q})).collect();
+    let r = gql(&q, json!({"i": input}))?[name].clone();
+    if r["status"] != "SUCCESS" {
+        return Err(ApiError::Other(format!("Updating the cart failed ({})", r["status"])));
+    }
+    Ok(r["result"].clone())
+}
+
+/// Increase quantities: items is [(product_id, quantity_to_add)].
+pub fn basket_add(items: &[(u64, i64)]) -> Result<Value> {
+    basket_mutation("basketItemsAdd", items)
+}
+
+/// Set absolute quantities; 0 removes the item.
+pub fn basket_set(items: &[(u64, i64)]) -> Result<Value> {
+    basket_mutation("basketItemsUpdate", items)
+}
+
+// ------------------------------------------------------------------------- product helpers
+
+pub fn id(p: &Value) -> u64 {
+    p["id"].as_u64().unwrap_or(0)
+}
+
+pub fn title(p: &Value) -> &str {
+    p["title"].as_str().unwrap_or("?")
+}
+
+/// A real discount (not just a label like 'Feestfavoriet').
+pub fn is_deal(p: &Value) -> bool {
+    p["priceV2"]["discount"]["type"].as_str().is_some()
+}
+
+pub fn deal_text(p: &Value) -> Option<&str> {
+    p["priceV2"]["discount"]["description"].as_str()
+}
+
+pub fn nutriscore(p: &Value) -> Option<String> {
+    p["icons"].as_array()?.iter().filter_map(Value::as_str).find_map(|i| i.strip_prefix("NUTRISCORE_").map(str::to_string))
+}
+
+pub fn price_now(p: &Value) -> Option<f64> {
+    p["priceV2"]["now"]["amount"].as_f64()
+}
+
+pub fn price_was(p: &Value) -> Option<f64> {
+    p["priceV2"]["was"]["amount"].as_f64()
+}
+
+pub fn unit_price(p: &Value) -> Option<f64> {
+    p["priceV2"]["unitInfo"]["price"]["amount"].as_f64()
+}
+
+pub fn orderable(p: &Value) -> bool {
+    p["availability"]["isOrderable"] != Value::Bool(false)
+}
+
+pub fn web_url(id: u64) -> String {
+    format!("https://www.ah.nl/producten/product/wi{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_codes() {
+        assert_eq!(extract_code("appie://login-exit?code=abc123def&x=1").as_deref(), Some("abc123def"));
+        assert_eq!(extract_code("  Zt9-k_ab12 ").as_deref(), Some("Zt9-k_ab12"));
+        assert_eq!(extract_code("code=a%2Fb12345").as_deref(), Some("a/b12345"));
+        assert_eq!(extract_code("hello world"), None);
+    }
+}

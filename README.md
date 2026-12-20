@@ -1,0 +1,83 @@
+# ah-cli
+
+Albert Heijn in your terminal: search products, browse bonus offers and manage your cart.
+Uses the (unofficial) mobile API at `api.ah.nl`. Written in Rust (clap, ureq, rustyline).
+
+## Install
+
+```sh
+cargo install --path .      # puts `ah` in ~/.cargo/bin
+ah completion --install     # bash/zsh/fish completion (commands, --options, product names)
+```
+
+Re-run `ah completion --install` after moving the binary: the generated script calls `ah` by its absolute
+path to complete values (product names, category ids, cart items) on the fly.
+
+## Development
+
+```sh
+cargo run -- search hagelslag
+cargo test
+```
+
+`src/api.rs` HTTP/GraphQL client · `src/ui.rs` tables, panels, colours · `src/commands.rs` search, product,
+bonus, cart · `src/login.rs` · `src/complete.rs` shell completion · `src/shell.rs` REPL · `src/main.rs` CLI definition. The shell banner is `ascii-banner.txt`, compiled in with `include_str!`.
+
+## Usage
+
+```sh
+ah                                  # interactive shell: Tab-completion, history, cart status bar
+ah search hagelslag                 # (alias: ah s) paged results; type a number for details, `a 3` to add, n/p to page
+ah search kaas --bonus --sort price # sort: relevance | price | price-desc | unit-price | name
+ah search pindakaas --vegan -n 20   # also --organic, --vegetarian, -c <category id>
+ah product 1607                     # product details (--open for ah.nl, --json for raw)
+ah bonus                            # this week's offers; `ah bonus koffie`, `ah bonus -c kaas`
+ah categories brood                 # category ids for `search -c`
+ah suggest hagel                    # search suggestions
+
+ah login                            # log in with your AH account (your own cart)
+ah whoami / ah logout
+
+ah cart                             # show cart; interactive: +2 / -2 / 2=5 / d 2 / a <text>
+ah cart add brood --bonus           # picks the best match (with a discount)
+ah cart add 2x melk, kaas, hagelslag x3, 1607
+ah cart add brood --pick            # choose from the results yourself
+ah cart remove melk                 # (alias: rm) by name, row number or id; -q 1 removes just one
+ah cart set hagelslag 4
+ah cart clear
+ah cart open                        # open ah.nl to check out
+
+ah help cart add                    # help for any command (or: ah cart add --help)
+```
+
+Every listing command takes `--json`. Set `AH_NO_INTERACTIVE=1` to disable the interactive prompts, `NO_COLOR=1`
+to disable colours. Short aliases: `s` (search), `b` (bonus), `c` (cart), `c a` (cart add), `c ls`, `c rm`.
+
+## Login
+
+`ah login` opens the AH login page. After you log in, AH redirects to an `appie://login-exit?code=…`
+link. On Linux, `ah login` registers itself as the handler for `appie://` links, so if the browser
+asks whether to open the link, allow it and the terminal continues on its own. Otherwise, open
+DevTools → Network before logging in, find the `appie://login-exit?code=…` request and paste it into the
+terminal. Tokens are stored in `~/.config/ah-cli/session.json` (mode 600) and refreshed automatically.
+
+Without logging in, the cart commands use a temporary anonymous cart.
+
+## How the API was mapped
+
+GraphQL introspection is disabled at `https://api.ah.nl/graphql`, but validation errors still give away
+argument types, so the schema was mapped by probing. What's used:
+
+| Purpose | Call |
+|---|---|
+| Anonymous token | `POST /mobile-auth/v1/auth/token/anonymous` `{"clientId":"appie"}` |
+| Login / refresh | `POST /mobile-auth/v1/auth/token` `{clientId, code}`, `…/token/refresh` `{clientId, refreshToken}` |
+| Search | `productSearch(input: {query, page, size, bonus: ALL, taxonomyId, properties})` |
+| Product(s) | `product(id: Int!)`, `products(productsInput: [{id}])` |
+| Cart | `basket { items summary }`, `basketItemsAdd(items: [{id, quantity}])` (adds), `basketItemsUpdate` (sets; 0 removes) |
+| Offers | `bonusSegments`, `bonusCategories` |
+| Account | `member { name { first last } emailAddress }` |
+| Suggestions / categories | REST `GET /mobile-services/product/search/v2/suggestions?query=`, facets of `…/search/v2` |
+
+The response is always gzipped. The price subgraph fails on very large pages, so sorted searches
+fetch results in chunks of 200.

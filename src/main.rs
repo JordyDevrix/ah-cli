@@ -1,0 +1,340 @@
+//! ah – Albert Heijn in your terminal.
+
+mod api;
+mod commands;
+mod complete;
+mod login;
+mod shell;
+mod ui;
+
+use clap::builder::styling::{AnsiColor, Color, RgbColor, Style, Styles};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::engine::ArgValueCompleter;
+
+const AFTER_HELP: &str = "Run `ah` without arguments for the interactive shell. Shell completion: `ah completion --install`.";
+
+fn styles() -> Styles {
+    let blue = Style::new().bold().fg_color(Some(Color::Rgb(RgbColor(0, 160, 226))));
+    Styles::styled()
+        .header(blue)
+        .usage(blue)
+        .literal(Style::new().bold())
+        .placeholder(Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack))))
+        .valid(Style::new().bold().fg_color(Some(Color::Rgb(RgbColor(255, 121, 0)))))
+        .error(Style::new().bold().fg_color(Some(Color::Ansi(AnsiColor::Red))))
+}
+
+#[derive(Parser)]
+#[command(
+    name = "ah",
+    version,
+    about = "Albert Heijn in your terminal: search products, browse offers and manage your cart.",
+    after_help = AFTER_HELP,
+    styles = styles(),
+    max_term_width = 110,
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// Search products (interactive paging in a terminal)
+    #[command(alias = "s")]
+    Search(SearchArgs),
+    /// Show everything about one product
+    Product {
+        /// Product id (shown in search results)
+        #[arg(value_name = "ID")]
+        id: u64,
+        /// Open the product page in your browser
+        #[arg(short, long)]
+        open: bool,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse this week's bonus offers
+    #[command(alias = "b")]
+    Bonus(BonusArgs),
+    /// List product categories and their ids (for `search -c`)
+    Categories {
+        /// Only categories with matches for this search
+        #[arg(add = ArgValueCompleter::new(complete::query))]
+        query: Vec<String>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show search suggestions for some text
+    Suggest {
+        /// Start of a product name
+        #[arg(required = true, add = ArgValueCompleter::new(complete::query))]
+        text: Vec<String>,
+    },
+    /// View and change your shopping cart
+    #[command(alias = "c")]
+    Cart(CartArgs),
+    /// Log in with your AH account (needed to use your own cart)
+    Login {
+        /// Login code, or the full appie://login-exit?code=… URL
+        #[arg(long)]
+        code: Option<String>,
+        /// Print the URL instead of opening a browser
+        #[arg(long)]
+        no_browser: bool,
+        /// Don't register the appie:// link handler
+        #[arg(long)]
+        no_handler: bool,
+    },
+    /// Receives appie://login-exit?code=… from the browser
+    #[command(hide = true)]
+    LoginCallback { url: String },
+    /// Forget your login on this machine
+    Logout,
+    /// Show who you're logged in as
+    Whoami,
+    /// Print or install shell completion (commands, --options and product names)
+    Completion {
+        /// Shell (detected from $SHELL when omitted)
+        shell: Option<ShellKind>,
+        /// Install into your shell's config
+        #[arg(long)]
+        install: bool,
+    },
+    /// Interactive shell with completion and history (also: `ah` with no arguments)
+    Shell,
+}
+
+#[derive(Args, Clone)]
+pub struct SearchArgs {
+    /// What to search for
+    #[arg(add = ArgValueCompleter::new(complete::query))]
+    pub query: Vec<String>,
+    /// Results per page
+    #[arg(short = 'n', long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=100))]
+    pub size: u64,
+    /// Page to start at
+    #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    pub page: u64,
+    /// Only products with a discount
+    #[arg(short, long)]
+    pub bonus: bool,
+    /// Category id (see `ah categories`)
+    #[arg(short, long, add = ArgValueCompleter::new(complete::category))]
+    pub category: Option<u64>,
+    /// Sort order
+    #[arg(short, long, value_enum, default_value_t = Sort::Relevance)]
+    pub sort: Sort,
+    #[command(flatten)]
+    pub diet: Diet,
+    /// Print raw JSON (no paging)
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Clone, Default)]
+pub struct Diet {
+    /// Only organic (biologisch)
+    #[arg(long)]
+    pub organic: bool,
+    /// Only vegetarian
+    #[arg(long)]
+    pub vegetarian: bool,
+    /// Only vegan
+    #[arg(long)]
+    pub vegan: bool,
+}
+
+impl Diet {
+    pub fn properties(&self) -> Vec<&'static str> {
+        let mut v = vec![];
+        if self.organic {
+            v.push(api::PROP_ORGANIC);
+        }
+        if self.vegetarian {
+            v.push(api::PROP_VEGETARIAN);
+        }
+        if self.vegan {
+            v.push(api::PROP_VEGAN);
+        }
+        v
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort {
+    Relevance,
+    Price,
+    PriceDesc,
+    UnitPrice,
+    Name,
+}
+
+#[derive(Args)]
+pub struct BonusArgs {
+    /// Filter offers by text
+    pub text: Vec<String>,
+    /// Bonus category id
+    #[arg(short, long, add = ArgValueCompleter::new(complete::bonus_category))]
+    pub category: Option<String>,
+    /// Offers per page
+    #[arg(short = 'n', long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=100))]
+    pub size: u64,
+    /// Also show Etos/Gall, free-delivery deals and 'Feestfavoriet' labels
+    #[arg(short, long)]
+    pub all: bool,
+    /// List bonus categories and exit
+    #[arg(long)]
+    pub categories: bool,
+    /// Print raw JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct CartArgs {
+    #[command(subcommand)]
+    pub cmd: Option<CartCmd>,
+    /// Print raw JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Subcommand)]
+pub enum CartCmd {
+    /// Show the cart (editable when run in a terminal)
+    #[command(alias = "ls")]
+    Show {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add products: `ah cart add brood --bonus`, `ah cart add 2x melk, kaas`, `ah cart add 1607`
+    #[command(alias = "a")]
+    Add {
+        /// Product id or search text. Separate several with commas; prefix '2x' or suffix 'x2' for quantity
+        #[arg(required = true, add = ArgValueCompleter::new(complete::query))]
+        item: Vec<String>,
+        /// How many to add
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(i64).range(1..))]
+        quantity: i64,
+        /// Prefer products with a discount
+        #[arg(short, long)]
+        bonus: bool,
+        /// Choose from the results instead of taking the best match
+        #[arg(short = 'i', long)]
+        pick: bool,
+        #[command(flatten)]
+        diet: Diet,
+    },
+    /// Remove an item (or some of it) from the cart
+    #[command(alias = "rm")]
+    Remove {
+        /// Product id, row number or part of the name
+        #[arg(add = ArgValueCompleter::new(complete::cart_item))]
+        target: String,
+        /// Remove only this many
+        #[arg(short, long, value_parser = clap::value_parser!(i64).range(1..))]
+        quantity: Option<i64>,
+    },
+    /// Set the quantity of a cart item (or of any product id)
+    Set {
+        /// Product id, row number or part of the name
+        #[arg(add = ArgValueCompleter::new(complete::cart_item))]
+        target: String,
+        /// New quantity (0 removes)
+        #[arg(value_parser = clap::value_parser!(i64).range(0..))]
+        quantity: i64,
+    },
+    /// Empty the cart
+    Clear {
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Open your cart on ah.nl to check out
+    Open,
+}
+
+#[derive(ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+/// Exit status of a command; the message has already been printed.
+pub struct Exit(pub i32);
+
+impl From<api::ApiError> for Exit {
+    fn from(e: api::ApiError) -> Self {
+        ui::error(&e.to_string());
+        Exit(1)
+    }
+}
+
+pub type CmdResult = Result<(), Exit>;
+
+pub fn fail(msg: &str) -> Exit {
+    ui::error(msg);
+    Exit(1)
+}
+
+pub fn run(cli: Cli) -> CmdResult {
+    use commands as c;
+    match cli.cmd {
+        None => {
+            if shell::interactive() {
+                shell::repl()
+            } else {
+                Cli::command().print_help().ok();
+                Ok(())
+            }
+        }
+        Some(Cmd::Search(a)) => c::search(a),
+        Some(Cmd::Product { id, open, json }) => c::product(id, open, json),
+        Some(Cmd::Bonus(a)) => c::bonus(a),
+        Some(Cmd::Categories { query, json }) => c::categories(&query.join(" "), json),
+        Some(Cmd::Suggest { text }) => {
+            for s in api::suggestions(&text.join(" "), 10.0) {
+                println!("{s}");
+            }
+            Ok(())
+        }
+        Some(Cmd::Cart(a)) => match a.cmd {
+            None => c::cart_show(a.json),
+            Some(CartCmd::Show { json }) => c::cart_show(json),
+            Some(CartCmd::Add { item, quantity, bonus, pick, diet }) => {
+                c::cart_add(&item.join(" "), quantity, bonus, pick, &diet.properties()).map(|_| ())
+            }
+            Some(CartCmd::Remove { target, quantity }) => c::cart_remove(&target, quantity),
+            Some(CartCmd::Set { target, quantity }) => c::cart_set(&target, quantity),
+            Some(CartCmd::Clear { yes }) => c::cart_clear(yes),
+            Some(CartCmd::Open) => {
+                let _ = open::that("https://www.ah.nl/mijnlijst");
+                Ok(())
+            }
+        },
+        Some(Cmd::Login { code, no_browser, no_handler }) => login::login(code, no_browser, no_handler),
+        Some(Cmd::LoginCallback { url }) => login::callback(&url),
+        Some(Cmd::Logout) => {
+            api::logout();
+            ui::success("Logged out.");
+            Ok(())
+        }
+        Some(Cmd::Whoami) => login::whoami(),
+        Some(Cmd::Completion { shell, install }) => complete::completion_cmd(shell, install),
+        Some(Cmd::Shell) => shell::repl(),
+    }
+}
+
+fn main() {
+    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
+    let cli = Cli::parse();
+    if let Err(Exit(code)) = run(cli) {
+        std::process::exit(code);
+    }
+}
