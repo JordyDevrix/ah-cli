@@ -21,7 +21,6 @@ That's all, on macOS and Linux. The installer sets up whatever is missing and ca
 It ends by starting a fresh shell, so `ah` works right away.
 
 On macOS, settings live in `~/Library/Application Support/ah-cli` and caches in `~/Library/Caches/ah-cli`.
-`ah login` can't register the `appie://` link handler there, so paste the code from DevTools (see Login).
 
 ## Development
 
@@ -66,10 +65,16 @@ to disable colours. Short aliases: `s` (search), `b` (bonus), `c` (cart), `c a` 
 ## Login
 
 `ah login` opens the AH login page. After you log in, AH redirects to an `appie://login-exit?code=…`
-link. On Linux, `ah login` registers itself as the handler for `appie://` links, so if the browser
-asks whether to open the link, allow it and the terminal continues on its own. Otherwise, open
-DevTools → Network before logging in, find the `appie://login-exit?code=…` request and paste it into the
-terminal. Tokens are stored in `~/.config/ah-cli/session.json` (mode 600) and refreshed automatically.
+link, which `ah` registers itself to receive, so the terminal continues on its own (allow the browser
+to open the link when it asks):
+
+- Linux: a hidden `ah-cli-login.desktop` entry, made the default for `x-scheme-handler/appie`.
+- macOS: a small background app, `ah-cli login.app` in `~/Library/Application Support/ah-cli`, built
+  with `osacompile` and registered as the `appie://` handler. (Only app bundles can claim link schemes on
+  macOS, and they receive the link as an Apple Event, so a plain command can't.)
+
+If that doesn't work, open DevTools → Network before logging in, find the `appie://login-exit?code=…`
+request and paste it into the terminal. Tokens are stored in `~/.config/ah-cli/session.json` (mode 600) and refreshed automatically.
 
 Without logging in, the cart commands use a temporary anonymous cart.
 

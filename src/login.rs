@@ -21,9 +21,20 @@ fn which(cmd: &str) -> bool {
     Command::new("sh").args(["-c", &format!("command -v {cmd}")]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// Make the browser hand appie://login-exit?code=… back to us (Linux desktops).
+/// Make the browser hand appie://login-exit?code=… back to us.
 fn register_url_handler() -> bool {
-    if !cfg!(target_os = "linux") || !which("xdg-mime") {
+    if cfg!(target_os = "linux") {
+        register_linux()
+    } else if cfg!(target_os = "macos") {
+        macos::register()
+    } else {
+        false
+    }
+}
+
+/// Linux: a hidden .desktop entry that is the default handler for x-scheme-handler/appie.
+fn register_linux() -> bool {
+    if !which("xdg-mime") {
         return false;
     }
     let Some(apps) = dirs::data_dir().map(|d| d.join("applications")) else { return false };
@@ -50,6 +61,114 @@ fn register_url_handler() -> bool {
         let _ = Command::new("update-desktop-database").arg(&apps).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
     ok
+}
+
+/// macOS: only an app bundle can claim a URL scheme, and it receives the URL as an Apple Event, not as
+/// an argument. So build a tiny AppleScript app whose `open location` handler runs
+/// `ah login-callback <url>`, declare the `appie` scheme in its Info.plist, sign it ad hoc (editing
+/// the plist breaks osacompile's signature, and Apple Silicon refuses unsigned apps), register it with
+/// LaunchServices and make it the default handler for appie://.
+mod macos {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    pub const BUNDLE_ID: &str = "cc.clovercloud.ah-cli.login";
+    const LSREGISTER: &str =
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    const PLISTBUDDY: &str = "/usr/libexec/PlistBuddy";
+
+    fn run(cmd: &str, args: &[&str]) -> bool {
+        Command::new(cmd).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    /// An AppleScript string literal.
+    fn applescript_string(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    pub fn script(exe: &Path) -> String {
+        format!(
+            "on open location theURL\n\
+             \tdo shell script (quoted form of {}) & \" login-callback \" & (quoted form of theURL)\n\
+             end open location\n\
+             on run\n\
+             end run\n",
+            applescript_string(&exe.to_string_lossy())
+        )
+    }
+
+    pub fn register() -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let dir = crate::api::config_dir();
+        let app = dir.join("ah-cli login.app");
+        let source = dir.join("ah-cli-login.applescript");
+        let script = script(&exe);
+        // rebuild only when the script (i.e. the path to `ah`) changed
+        let fresh = app.join("Contents/Info.plist").exists()
+            && std::fs::read_to_string(&source).ok().as_deref() == Some(script.as_str());
+        if !fresh {
+            if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&source, &script).is_err() {
+                return false;
+            }
+            let _ = std::fs::remove_dir_all(&app);
+            let (app_s, src_s) = (app.to_string_lossy().into_owned(), source.to_string_lossy().into_owned());
+            if !run("osacompile", &["-o", &app_s, &src_s]) {
+                return false;
+            }
+            let plist = app.join("Contents/Info.plist").to_string_lossy().into_owned();
+            let edit = |cmd: &str| run(PLISTBUDDY, &["-c", cmd, &plist]);
+            for key in ["CFBundleIdentifier", "CFBundleURLTypes", "LSUIElement"] {
+                edit(&format!("Delete :{key}")); // may not exist yet
+            }
+            let ok = edit(&format!("Add :CFBundleIdentifier string {BUNDLE_ID}"))
+                && edit("Add :LSUIElement bool true") // no Dock icon
+                && edit("Add :CFBundleURLTypes array")
+                && edit("Add :CFBundleURLTypes:0 dict")
+                && edit("Add :CFBundleURLTypes:0:CFBundleURLName string ah-cli login")
+                && edit("Add :CFBundleURLTypes:0:CFBundleURLSchemes array")
+                && edit("Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string appie");
+            if !ok {
+                return false;
+            }
+            run("codesign", &["--force", "--deep", "--sign", "-", &app_s]);
+        }
+        let app_s = app.to_string_lossy().into_owned();
+        run(LSREGISTER, &["-f", &app_s]);
+        set_default_handler("appie", BUNDLE_ID)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_default_handler(scheme: &str, bundle_id: &str) -> bool {
+        use std::ffi::{CString, c_char, c_void};
+        type CFStringRef = *const c_void;
+        const UTF8: u32 = 0x0800_0100;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
+            fn CFRelease(cf: *const c_void);
+        }
+        #[link(name = "CoreServices", kind = "framework")]
+        unsafe extern "C" {
+            fn LSSetDefaultHandlerForURLScheme(scheme: CFStringRef, bundle_id: CFStringRef) -> i32;
+        }
+        let (Ok(scheme), Ok(bundle)) = (CString::new(scheme), CString::new(bundle_id)) else { return false };
+        unsafe {
+            let s = CFStringCreateWithCString(std::ptr::null(), scheme.as_ptr(), UTF8);
+            let b = CFStringCreateWithCString(std::ptr::null(), bundle.as_ptr(), UTF8);
+            if s.is_null() || b.is_null() {
+                return false;
+            }
+            let status = LSSetDefaultHandlerForURLScheme(s, b);
+            CFRelease(s);
+            CFRelease(b);
+            status == 0
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_default_handler(_scheme: &str, _bundle_id: &str) -> bool {
+        false
+    }
 }
 
 /// Is a line waiting on stdin? Checked with select(), not a reader thread (which would be left
@@ -162,4 +281,15 @@ pub fn whoami() -> CmdResult {
         c(if name.is_empty() { m["id"].to_string() } else { name }, BOLD)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn macos_handler_script_quotes_the_path() {
+        let s = super::macos::script(std::path::Path::new("/Users/jo \"x\"/.cargo/bin/ah"));
+        assert!(s.starts_with("on open location theURL\n"));
+        assert!(s.contains(r#"do shell script (quoted form of "/Users/jo \"x\"/.cargo/bin/ah") & " login-callback " & (quoted form of theURL)"#));
+        assert!(s.contains("end open location"));
+    }
 }
