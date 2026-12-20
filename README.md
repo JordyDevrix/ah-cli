@@ -6,12 +6,22 @@ Uses the (unofficial) mobile API at `api.ah.nl`. Written in Rust (clap, ureq, ru
 ## Install
 
 ```sh
-cargo install --path .      # puts `ah` in ~/.cargo/bin
-ah completion --install     # bash/zsh/fish completion (commands, --options, product names)
+git clone ssh://git@git.clovercloud.cc:443/JordyDevrix/ah-cli.git
+cd ah-cli && ./install.sh
 ```
 
-Re-run `ah completion --install` after moving the binary: the generated script calls `ah` by its absolute
-path to complete values (product names, category ids, cart items) on the fly.
+That's all, on macOS and Linux. The installer sets up whatever is missing and can be rerun at any time
+(also to update after a `git pull`):
+
+1. build tools: the Xcode command line tools on macOS, a C compiler on Linux (may ask for your password)
+2. Rust, via rustup, if there's none or it's older than the `rust-version` in `Cargo.toml`
+3. builds and installs `ah` to `~/.cargo/bin` and adds that to your PATH
+4. Tab completion for your shell (bash, zsh or fish)
+
+It ends by starting a fresh shell, so `ah` works right away.
+
+On macOS, settings live in `~/Library/Application Support/ah-cli` and caches in `~/Library/Caches/ah-cli`.
+`ah login` can't register the `appie://` link handler there, so paste the code from DevTools (see Login).
 
 ## Development
 

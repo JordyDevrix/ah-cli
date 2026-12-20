@@ -28,9 +28,56 @@ pub fn color_enabled() -> bool {
     *ON.get_or_init(|| std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
 }
 
+/// 24-bit colour only when the terminal says it supports it (COLORTERM); otherwise 256 colours.
+/// macOS Terminal.app, for one, doesn't set COLORTERM and mangles 24-bit colour codes.
+pub fn truecolor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
+            || std::env::var("TERM_PROGRAM").is_ok_and(|t| matches!(t.as_str(), "iTerm.app" | "WezTerm" | "ghostty" | "vscode"))
+    })
+}
+
+/// Nearest xterm-256 colour for an RGB value.
+pub fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let idx = |v: u8| LEVELS.iter().enumerate().min_by_key(|(_, l)| (**l as i32 - v as i32).abs()).unwrap().0 as u8;
+    let (ri, gi, bi) = (idx(r), idx(g), idx(b));
+    let cube = 16 + 36 * ri + 6 * gi + bi;
+    // greys are better served by the grey ramp
+    if r.abs_diff(g) < 10 && g.abs_diff(b) < 10 {
+        let avg = (r as u16 + g as u16 + b as u16) / 3;
+        if avg > 8 && avg < 238 {
+            return 232 + ((avg - 8) / 10) as u8;
+        }
+    }
+    cube
+}
+
+/// Rewrite 38;2;r;g;b / 48;2;r;g;b into 38;5;n / 48;5;n.
+fn downgrade(style: &str) -> String {
+    let parts: Vec<&str> = style.split(';').collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        if (parts[i] == "38" || parts[i] == "48") && parts.get(i + 1) == Some(&"2") && i + 4 < parts.len() {
+            let v: Vec<u8> = parts[i + 2..i + 5].iter().map(|p| p.parse().unwrap_or(0)).collect();
+            out.push(format!("{};5;{}", parts[i], rgb_to_256(v[0], v[1], v[2])));
+            i += 5;
+        } else {
+            out.push(parts[i].to_string());
+            i += 1;
+        }
+    }
+    out.join(";")
+}
+
 pub fn c(s: impl AsRef<str>, style: &str) -> String {
     let s = s.as_ref();
-    if color_enabled() && !s.is_empty() { format!("\x1b[{style}m{s}\x1b[0m") } else { s.to_string() }
+    if !color_enabled() || s.is_empty() {
+        return s.to_string();
+    }
+    if truecolor() { format!("\x1b[{style}m{s}\x1b[0m") } else { format!("\x1b[{}m{s}\x1b[0m", downgrade(style)) }
 }
 
 fn ansi_re() -> &'static Regex {
@@ -494,6 +541,14 @@ mod tests {
         assert_eq!(euro(Some(1234.5)), "€ 1.234,50");
         assert_eq!(euro(Some(0.0)), "€ 0,00");
         assert_eq!(euro(None), "–");
+    }
+
+    #[test]
+    fn downgrades_colours() {
+        assert_eq!(downgrade("1;38;2;255;121;0"), "1;38;5;208");
+        assert_eq!(downgrade("1;97;48;2;255;121;0"), "1;97;48;5;208");
+        assert_eq!(downgrade("38;5;246"), "38;5;246");
+        assert_eq!(rgb_to_256(0, 160, 226), 38);
     }
 
     #[test]

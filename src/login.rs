@@ -52,11 +52,20 @@ fn register_url_handler() -> bool {
     ok
 }
 
-/// Is a line waiting on stdin? (poll, so no reader thread is left behind to steal later input)
+/// Is a line waiting on stdin? Checked with select(), not a reader thread (which would be left
+/// behind to steal later input) and not poll() (which doesn't work on terminals on macOS).
 #[cfg(unix)]
 fn stdin_ready(timeout: Duration) -> bool {
-    let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut fds, 1, timeout.as_millis() as libc::c_int) > 0 }
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut set);
+        libc::FD_SET(libc::STDIN_FILENO, &mut set);
+        let mut tv = libc::timeval {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+        };
+        libc::select(libc::STDIN_FILENO + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) > 0
+    }
 }
 
 #[cfg(not(unix))]

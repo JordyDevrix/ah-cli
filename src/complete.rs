@@ -201,6 +201,9 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+const ZSH_LINE: &str =
+    "(( $+functions[compdef] )) || { autoload -Uz compinit && compinit }; source <(COMPLETE=zsh ah)";
+
 fn ensure_line(rc: &PathBuf, line: &str) -> std::io::Result<()> {
     let content = fs::read_to_string(rc).unwrap_or_default();
     if !content.lines().any(|l| l.trim() == line) {
@@ -225,12 +228,16 @@ pub fn completion_cmd(shell: Option<ShellKind>, install: bool) -> CmdResult {
             let path = home().join(".bash_completions").join("ah.sh");
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(&path, registration_script("bash").map_err(std::io::Error::other)?)?;
-            ensure_line(&home().join(".bashrc"), &format!("source '{}'", path.display()))?;
+            // macOS terminals start login shells, which read ~/.bash_profile instead of ~/.bashrc
+            let rc = if cfg!(target_os = "macos") { ".bash_profile" } else { ".bashrc" };
+            ensure_line(&home().join(rc), &format!("source '{}'", path.display()))?;
             Ok(path)
         }
         ShellKind::Zsh => {
             let rc = home().join(".zshrc");
-            ensure_line(&rc, "source <(COMPLETE=zsh ah)")?;
+            // a stock zsh (e.g. macOS's default) hasn't loaded the completion system, so `compdef`
+            // would be missing; load it only when nothing (like oh-my-zsh) already has
+            ensure_line(&rc, ZSH_LINE)?;
             Ok(rc)
         }
         ShellKind::Fish => {

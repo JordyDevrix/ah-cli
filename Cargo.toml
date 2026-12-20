@@ -2,6 +2,8 @@
 name = "ah-cli"
 version = "0.3.0"
 edition = "2024"
+# highest minimum among the locked dependencies (`home` needs 1.88); install.sh reads this
+rust-version = "1.88"
 description = "Albert Heijn in your terminal: search products, browse offers, manage your cart."
 
 [[bin]]
@@ -11,7 +13,10 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 clap_complete = { version = "4.6", features = ["unstable-dynamic"] }
-ureq = "3"
+# rustls with the `ring` backend: a much smaller C build than the default aws-lc, so fewer
+# ways for `cargo install` to fail (notably on macOS)
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde_json = "1"
 flate2 = "1"
 regex = "1"

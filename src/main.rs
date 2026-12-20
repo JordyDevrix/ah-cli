@@ -7,20 +7,20 @@ mod login;
 mod shell;
 mod ui;
 
-use clap::builder::styling::{AnsiColor, Color, RgbColor, Style, Styles};
+use clap::builder::styling::{Ansi256Color, AnsiColor, Color, Style, Styles};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::engine::ArgValueCompleter;
 
 const AFTER_HELP: &str = "Run `ah` without arguments for the interactive shell. Shell completion: `ah completion --install`.";
 
 fn styles() -> Styles {
-    let blue = Style::new().bold().fg_color(Some(Color::Rgb(RgbColor(0, 160, 226))));
+    let blue = Style::new().bold().fg_color(Some(Color::Ansi256(Ansi256Color(38))));
     Styles::styled()
         .header(blue)
         .usage(blue)
         .literal(Style::new().bold())
         .placeholder(Style::new().fg_color(Some(Color::Ansi(AnsiColor::BrightBlack))))
-        .valid(Style::new().bold().fg_color(Some(Color::Rgb(RgbColor(255, 121, 0)))))
+        .valid(Style::new().bold().fg_color(Some(Color::Ansi256(Ansi256Color(208)))))
         .error(Style::new().bold().fg_color(Some(Color::Ansi(AnsiColor::Red))))
 }
 
@@ -332,6 +332,10 @@ pub fn run(cli: Cli) -> CmdResult {
 }
 
 fn main() {
+    // TLS for api.ah.nl; ureq is built without a default crypto backend (see Cargo.toml).
+    // `ring` is deprecated only for lacking post-quantum key exchange, which this tool doesn't need.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     let cli = Cli::parse();
     if let Err(Exit(code)) = run(cli) {
