@@ -62,7 +62,7 @@ jobs:
           sed -i "0,/^version = \".*\"/s//version = \"$v\"/" Cargo.toml
           # the package's own entry in Cargo.lock: the line after name = "ah-cli"
           sed -i "/^name = \"ah-cli\"$/{n;s/^version = \".*\"/version = \"$v\"/}" Cargo.lock
-          cargo metadata --locked --offline --format-version 1 >/dev/null # the lock file still fits
+          cargo metadata --locked --format-version 1 >/dev/null # the lock file still fits
           if ! git diff --quiet; then
             git commit --quiet -am "Release v$v [skip ci]"
           fi
