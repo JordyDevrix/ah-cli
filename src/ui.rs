@@ -573,4 +573,41 @@ mod tests {
         assert_eq!(truncate("hagelslag", 20), "hagelslag");
         assert_eq!(truncate("hagelslag puur", 8), "hagelsl…");
     }
+
+    #[test]
+    fn truncates_by_display_width() {
+        assert_eq!(truncate("", 3), "");
+        assert_eq!(truncate("日本語テキスト", 5), "日本…");
+        assert!(UnicodeWidthStr::width(truncate("日本語テキスト", 5).as_str()) <= 5);
+    }
+
+    #[test]
+    fn strips_escapes_for_width() {
+        let s = "\x1b[1;31mred\x1b[0m and \x1b]8;;https://ah.nl\x1b\\link\x1b]8;;\x1b\\";
+        assert_eq!(strip(s), "red and link");
+        assert_eq!(width(s), 12);
+        assert_eq!(width("€ 2,39"), 6);
+    }
+
+    #[test]
+    fn maps_greys_to_the_grey_ramp() {
+        assert_eq!(rgb_to_256(128, 128, 128), 244);
+        assert_eq!(rgb_to_256(0, 0, 0), 16);
+        assert_eq!(rgb_to_256(255, 255, 255), 231);
+        assert_eq!(rgb_to_256(255, 0, 0), 196);
+    }
+
+    #[test]
+    fn plain_output_when_not_a_terminal() {
+        // tests run with stdout captured, so colour is off
+        assert_eq!(c("text", BLUE), "text");
+        assert_eq!(highlight(" row"), ">row");
+    }
+
+    #[test]
+    fn formats_large_and_negative_euros() {
+        assert_eq!(euro(Some(1_000_000.0)), "€ 1.000.000,00");
+        assert_eq!(euro(Some(0.999)), "€ 1,00");
+        assert_eq!(euro(Some(-3.5)), "-€ 3,50");
+    }
 }

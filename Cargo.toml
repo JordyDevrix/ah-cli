@@ -4,7 +4,10 @@ version = "0.3.0"
 edition = "2024"
 # highest minimum among the locked dependencies (`home` needs 1.88); install.sh reads this
 rust-version = "1.88"
-description = "Albert Heijn in your terminal: search products, browse offers, manage your cart."
+description = "Unofficial Albert Heijn client for the terminal: search products, browse offers, manage your cart. Not affiliated with or sponsored by Albert Heijn."
+license = "AGPL-3.0-or-later"
+authors = ["Jordy (JordyDevrix)"]
+repository = "https://git.clovercloud.cc/JordyDevrix/ah-cli"
 
 [[bin]]
 name = "ah"

@@ -237,6 +237,9 @@ pub fn login(code: Option<String>, no_browser: bool, no_handler: bool) -> CmdRes
             }
             steps.push("   Otherwise: open DevTools (F12) → Network before logging in, find the request to".into());
             steps.push(format!("   {} and paste it (or just the code) here.", c("appie://login-exit?code=…", BOLD)));
+            steps.push(String::new());
+            steps.push("You log in on AH's own site; ah never sees your password, only the login code.".into());
+            steps.push(crate::UNOFFICIAL.to_string() + ".");
             print!("{}", ui::panel(&steps, Some("Log in to Albert Heijn")));
             println!("{}", ui::link(api::LOGIN_URL, api::LOGIN_URL));
             if !no_browser {

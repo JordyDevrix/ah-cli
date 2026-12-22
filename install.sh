@@ -5,6 +5,9 @@
 #   bash install.sh       from anywhere else: the repository is cloned to a temporary directory
 #
 # Works on macOS and Linux. Written for bash 3.2 (the version macOS ships).
+#
+# ah-cli is an unofficial solo project: not made, maintained or sponsored by Albert Heijn.
+# Licensed under the AGPL-3.0-or-later; see LICENSE and NOTICE.
 
 set -euo pipefail
 
@@ -191,6 +194,7 @@ esac
 
 printf '\n%sah is installed.%s Try: %sah search hagelslag%s, %sah bonus%s, or just %sah%s\n' \
   "$GREEN" "$RESET" "$BLUE" "$RESET" "$BLUE" "$RESET" "$BLUE" "$RESET"
+printf '%sah-cli is an unofficial solo project: not made, maintained or sponsored by Albert Heijn.%s\n' "$DIM" "$RESET"
 
 # Start a fresh shell so the PATH and completion work right away, without opening a new terminal.
 if [ -t 0 ] && [ -t 1 ] && [ -z "${AH_INSTALL_NO_EXEC:-}" ] && have "$LOGIN_SHELL"; then

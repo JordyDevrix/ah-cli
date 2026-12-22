@@ -1,4 +1,5 @@
-//! ah – Albert Heijn in your terminal.
+//! ah – an unofficial Albert Heijn client for the terminal. A solo project: not made, maintained,
+//! endorsed or sponsored by Albert Heijn.
 
 mod api;
 mod commands;
@@ -12,7 +13,13 @@ use clap::builder::styling::{Ansi256Color, AnsiColor, Color, Style, Styles};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::engine::ArgValueCompleter;
 
-const AFTER_HELP: &str = "Run `ah` without arguments for the interactive shell. Shell completion: `ah completion --install`.";
+/// Shown in `ah --help`, the shell's welcome and the login steps.
+pub const UNOFFICIAL: &str = "Unofficial solo project, not made, maintained or sponsored by Albert Heijn";
+
+const AFTER_HELP: &str = "Run `ah` without arguments for the interactive shell. Shell completion: `ah completion --install`.\n\n\
+ah-cli is an unofficial solo project. It is not made, maintained, endorsed or sponsored by Albert Heijn \
+and is not affiliated with Albert Heijn B.V. or Ahold Delhaize. \"Albert Heijn\" and \"AH\" are their trademarks. \
+Licensed under the AGPL-3.0-or-later.";
 
 fn styles() -> Styles {
     let blue = Style::new().bold().fg_color(Some(Color::Ansi256(Ansi256Color(38))));
@@ -29,7 +36,7 @@ fn styles() -> Styles {
 #[command(
     name = "ah",
     version,
-    about = "Albert Heijn in your terminal: search products, browse offers and manage your cart.",
+    about = "Unofficial Albert Heijn client: search products, browse offers and manage your cart.",
     after_help = AFTER_HELP,
     styles = styles(),
     max_term_width = 110,
@@ -341,5 +348,46 @@ fn main() {
     let cli = Cli::parse();
     if let Err(Exit(code)) = run(cli) {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("ah").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_commands_and_aliases() {
+        assert!(parse(&[]).unwrap().cmd.is_none());
+        assert!(matches!(parse(&["s", "kaas"]).unwrap().cmd, Some(Cmd::Search(_))));
+        assert!(matches!(parse(&["b"]).unwrap().cmd, Some(Cmd::Bonus(_))));
+        assert!(matches!(parse(&["product", "1607", "--json"]).unwrap().cmd, Some(Cmd::Product { id: 1607, json: true, .. })));
+        assert!(matches!(parse(&["logout"]).unwrap().cmd, Some(Cmd::Logout)));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&["product", "abc"]).is_err());
+        assert!(parse(&["search", "kaas", "--sort", "cheapest"]).is_err());
+        assert!(parse(&["cart", "set", "melk", "-1"]).is_err());
+        assert!(parse(&["cart", "remove", "melk", "-q", "0"]).is_err());
+        assert!(parse(&["suggest"]).is_err());
+        assert!(parse(&["frobnicate"]).is_err());
+    }
+
+    #[test]
+    fn help_carries_the_disclaimer_and_license() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("not made, maintained, endorsed or sponsored by Albert"));
+        assert!(help.contains("AGPL-3.0-or-later"));
+        assert!(help.contains("Unofficial"));
     }
 }

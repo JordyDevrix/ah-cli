@@ -1,0 +1,48 @@
+ah-cli: an unofficial Albert Heijn client for the terminal
+Copyright (C) 2026 Jordy (JordyDevrix) <https://git.clovercloud.cc/JordyDevrix/ah-cli>
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+Affero General Public License (the LICENSE file) for more details.
+
+In plain words
+--------------
+- You may use, copy, study, change and share ah-cli, for any purpose, for free.
+- You may also make money with it (sell it, offer it as a service, ship it in a product), as long
+  as you keep the complete source code of your version, including your changes, available to
+  everyone you give it to or who uses it over a network, under this same license.
+- You may not turn it, or a modified version, into closed-source software.
+- You may not claim that you made ah-cli: keep the copyright and author notices, and mark your
+  changes as yours.
+This summary is for convenience only; the LICENSE and the terms below are what apply.
+
+Additional terms (section 7 of the GNU AGPL v3)
+-----------------------------------------------
+As permitted by section 7 of the GNU Affero General Public License version 3, the following
+additional terms apply to this program:
+
+a) Attribution (section 7(b)). Every copy and every modified version must preserve the copyright
+   notice above, this NOTICE file, and the author attribution "ah-cli by Jordy (JordyDevrix)" in
+   the documentation and in any "about", "--help" or similar screen that shows license or author
+   information.
+
+b) No misrepresentation of origin (section 7(c)). You may not claim, or suggest, that you are the
+   original author of this program. Modified versions must be clearly marked as modified and must
+   carry a different name or a notice stating that they differ from the original ah-cli.
+
+c) Names and trademarks (section 7(e)). This license grants no rights to use the name of the
+   author, or the names, logos or trademarks of Albert Heijn B.V. or Ahold Delhaize, other than
+   as needed to describe the origin of the program and what it works with.
+
+Not affiliated with Albert Heijn
+--------------------------------
+ah-cli is a solo hobby project. It is not made, maintained, endorsed or sponsored by Albert Heijn,
+and it is not affiliated with Albert Heijn B.V. or Ahold Delhaize in any way. "Albert Heijn",
+"AH", "Appie" and the AH logo are trademarks of their respective owners and are used here only to
+describe what the program works with. ah-cli does not contain any Albert Heijn logo, artwork,
+source code or documentation. It talks to the same public endpoints the AH app uses, as your own
+client, with your own account.

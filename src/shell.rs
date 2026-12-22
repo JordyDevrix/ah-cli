@@ -238,7 +238,8 @@ impl Helper for ShellHelper {}
 
 const BANNER: &str = include_str!("../ascii-banner.txt");
 
-/// The logo from ascii-banner.txt: blank rows and common indentation trimmed, coloured per character.
+/// The shopping cart from ascii-banner.txt (original art, deliberately not AH's logo): blank rows and
+/// common indentation trimmed, coloured per character.
 fn logo_lines() -> Vec<String> {
     let rows: Vec<&str> = BANNER.lines().map(str::trim_end).collect();
     let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(0);
@@ -249,7 +250,7 @@ fn logo_lines() -> Vec<String> {
     rows.iter()
         .map(|r| {
             let r = format!("{:<width$}", r.get(indent..).unwrap_or(""));
-            // colour runs of the same character class: '+' is the blue logo, ';:' its soft edges
+            // colour runs of the same character class: '+' is the blue cart, ';:' the basket's mesh
             let mut out = String::new();
             let mut run = String::new();
             let mut style = "";
@@ -274,8 +275,9 @@ fn logo_lines() -> Vec<String> {
 
 fn welcome() -> String {
     let text = [
-        c("Albert Heijn", BLUE),
-        c("in your terminal", ui::BOLD),
+        format!("{} {}", c("ah-cli", BLUE), c("· groceries in your terminal", ui::BOLD)),
+        c("Unofficial solo project: not made,", DIM),
+        c("maintained or sponsored by Albert Heijn", DIM),
         String::new(),
         format!("{}  search products", c(format!("{:<22}", "search hagelslag"), ui::BOLD)),
         format!("{}  this week's offers", c(format!("{:<22}", "bonus"), ui::BOLD)),
@@ -292,7 +294,9 @@ fn welcome() -> String {
     let mut out = String::from("\n");
     if logo_w + 4 + text_w <= ui::term_width() {
         let top = logo.len().saturating_sub(text.len()) / 2;
-        for (i, l) in logo.iter().enumerate() {
+        let blank = " ".repeat(logo_w);
+        for i in 0..logo.len().max(top + text.len()) {
+            let l = logo.get(i).unwrap_or(&blank);
             let t = i.checked_sub(top).and_then(|j| text.get(j)).map(String::as_str).unwrap_or("");
             out += format!("  {l}  {t}").trim_end();
             out.push('\n');
@@ -373,4 +377,36 @@ pub fn repl() -> CmdResult {
     }
     let _ = ed.save_history(&history);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_words_like_a_shell() {
+        assert_eq!(split_words("cart add  2x melk"), ["cart", "add", "2x", "melk"]);
+        assert_eq!(split_words(r#"search "volle melk" 'pinda kaas'"#), ["search", "volle melk", "pinda kaas"]);
+        assert_eq!(split_words("say \"it's\""), ["say", "it's"]);
+        assert!(split_words("   ").is_empty());
+    }
+
+    #[test]
+    fn banner_is_trimmed_and_rectangular() {
+        let logo = logo_lines();
+        assert!(logo.len() >= 5);
+        let w = ui::width(&logo[0]);
+        assert!(logo.iter().all(|l| ui::width(l) == w));
+        assert!(!logo.first().unwrap().trim().is_empty() && !logo.last().unwrap().trim().is_empty());
+        assert!(logo.iter().any(|l| l.starts_with(|c: char| !c.is_whitespace())), "common indent removed");
+    }
+
+    #[test]
+    fn welcome_says_it_is_unofficial() {
+        let w = ui::strip(&welcome());
+        assert!(w.contains("Unofficial solo project"));
+        assert!(w.contains("sponsored by Albert Heijn"));
+        assert!(w.contains("ah-cli"));
+        assert!(w.contains("exit or Ctrl-D"), "no text lines dropped");
+    }
 }

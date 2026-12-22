@@ -523,4 +523,101 @@ mod tests {
         assert_eq!(extract_code("code=a%2Fb12345").as_deref(), Some("a/b12345"));
         assert_eq!(extract_code("hello world"), None);
     }
+
+    #[test]
+    fn extract_code_edge_cases() {
+        assert_eq!(extract_code("https://x/?a=1&code=xyz98765#frag").as_deref(), Some("xyz98765"));
+        assert_eq!(extract_code("short"), None, "bare codes need 8+ characters");
+        assert_eq!(extract_code(""), None);
+        assert_eq!(extract_code("abc def ghijkl"), None);
+    }
+
+    #[test]
+    fn percent_decodes() {
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+    }
+
+    #[test]
+    fn urlencodes() {
+        assert_eq!(urlencode("hagelslag puur"), "hagelslag+puur");
+        assert_eq!(urlencode("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(urlencode("café&x=1"), "caf%C3%A9%26x%3D1");
+        assert_eq!(percent_decode(&urlencode("kaas/48+")), "kaas/48+");
+    }
+
+    #[test]
+    fn adds_expiry() {
+        let before = now();
+        let d = with_expiry(json!({"access_token": "t", "expires_in": 600}));
+        let exp = d["expires_at"].as_f64().unwrap();
+        assert!(exp >= before + 600.0 && exp <= now() + 600.0);
+        assert_eq!(d["access_token"], "t");
+        let d = with_expiry(json!({}));
+        assert!(d["expires_at"].as_f64().unwrap() <= now());
+    }
+
+    fn sample() -> Value {
+        json!({
+            "id": 1607,
+            "title": "AH Hagelslag puur",
+            "priceV2": {
+                "now": {"amount": 2.19},
+                "was": {"amount": 2.79},
+                "unitInfo": {"price": {"amount": 5.48}},
+                "discount": {"type": "BONUS", "description": "2e halve prijs"}
+            },
+            "icons": ["VEGAN", "NUTRISCORE_E"],
+            "availability": {"isOrderable": true}
+        })
+    }
+
+    #[test]
+    fn reads_product_fields() {
+        let p = sample();
+        assert_eq!(id(&p), 1607);
+        assert_eq!(title(&p), "AH Hagelslag puur");
+        assert!(is_deal(&p));
+        assert_eq!(deal_text(&p), Some("2e halve prijs"));
+        assert_eq!(nutriscore(&p).as_deref(), Some("E"));
+        assert_eq!(price_now(&p), Some(2.19));
+        assert_eq!(price_was(&p), Some(2.79));
+        assert_eq!(unit_price(&p), Some(5.48));
+        assert!(orderable(&p));
+        assert_eq!(web_url(id(&p)), "https://www.ah.nl/producten/product/wi1607");
+    }
+
+    #[test]
+    fn product_fields_have_safe_defaults() {
+        let p = json!({});
+        assert_eq!(id(&p), 0);
+        assert_eq!(title(&p), "?");
+        assert!(!is_deal(&p));
+        assert_eq!(deal_text(&p), None);
+        assert_eq!(nutriscore(&p), None);
+        assert_eq!(price_now(&p), None);
+        assert!(orderable(&p), "unknown availability counts as orderable");
+        assert!(!orderable(&json!({"availability": {"isOrderable": false}})));
+        // a label without a discount type is not a deal
+        assert!(!is_deal(&json!({"priceV2": {"discount": {"description": "Feestfavoriet"}}})));
+    }
+
+    #[test]
+    fn writes_private_files() {
+        let dir = std::env::temp_dir().join(format!("ah-cli-test-{}", std::process::id()));
+        let file = dir.join("nested").join("session.json");
+        write_private(&file, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"a\":1}");
+        write_private(&file, "{}").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
+        assert!(!file.with_extension("tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -1,7 +1,12 @@
 # ah-cli
 
-Albert Heijn in your terminal: search products, browse bonus offers and manage your cart.
-Uses the (unofficial) mobile API at `api.ah.nl`. Written in Rust (clap, ureq, rustyline).
+An unofficial Albert Heijn client for your terminal: search products, browse bonus offers and manage your cart.
+Uses the undocumented mobile API at `api.ah.nl`. Written in Rust (clap, ureq, rustyline).
+
+> **Not affiliated with Albert Heijn.** ah-cli is a solo hobby project. It is not made, maintained,
+> endorsed or sponsored by Albert Heijn, and it is not related to Albert Heijn B.V. or Ahold Delhaize in
+> any way. Don't contact AH's customer service about it; open an issue here instead.
+> See [Disclaimer](#disclaimer).
 
 ## Install
 
@@ -26,7 +31,7 @@ On macOS, settings live in `~/Library/Application Support/ah-cli` and caches in 
 
 ```sh
 cargo run -- search hagelslag
-cargo test
+cargo test        # unit tests plus end-to-end tests of the binary; no network or AH account needed
 ```
 
 `src/api.rs` HTTP/GraphQL client · `src/ui.rs` tables, panels, colours · `src/commands.rs` search, product,
@@ -103,7 +108,8 @@ Without logging in, the cart commands use a temporary anonymous cart.
 ## How the API was mapped
 
 GraphQL introspection is disabled at `https://api.ah.nl/graphql`, but validation errors still give away
-argument types, so the schema was mapped by probing. What's used:
+argument types, so the schema was mapped by probing it from the outside. The AH app was not decompiled,
+and no AH source code or internal documentation was used. What's used:
 
 | Purpose | Call |
 |---|---|
@@ -118,3 +124,27 @@ argument types, so the schema was mapped by probing. What's used:
 
 The response is always gzipped. The price subgraph fails on very large pages, so sorted searches
 fetch results in chunks of 200.
+
+## Disclaimer
+
+ah-cli is an independent, unofficial project by one person. It is **not** made, maintained, endorsed or
+sponsored by Albert Heijn, and it is not affiliated with Albert Heijn B.V. or Ahold Delhaize. "Albert
+Heijn", "AH", "Appie" and the AH logo are trademarks of their owners; they are named here only to say what
+the program works with. This repository contains no AH logo, artwork, source code or documentation.
+
+ah-cli talks to the same endpoints the AH app uses, as a client for your own account. That API is
+undocumented and can change or stop working at any time, and AH may not like it being used by other
+clients (see AH's terms and conditions). Use it for your own shopping, keep the request rate low, and
+use it at your own risk. You log in on AH's own website; ah-cli never sees your password, and your
+tokens stay on your machine.
+
+## License
+
+Copyright (C) 2026 Jordy (JordyDevrix). ah-cli is free software under the
+[GNU Affero General Public License v3.0 or later](LICENSE), with the additional terms in [NOTICE](NOTICE).
+In short:
+
+- Use, change and share it freely, for any purpose.
+- You may make money with it, but your version (including your changes) must stay open source under the
+  same license, also when you offer it as a network service. Closed-source versions are not allowed.
+- Keep the copyright and author notices, don't claim you made it, and mark modified versions as such.

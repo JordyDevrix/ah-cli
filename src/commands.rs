@@ -521,3 +521,92 @@ pub fn cart_clear(yes: bool) -> CmdResult {
     ui::success("Cart emptied.");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn qty(chunk: &str) -> Option<(String, String)> {
+        qty_re().captures(chunk).map(|m| match m.get(1) {
+            Some(n) => (n.as_str().to_string(), m[2].to_string()),
+            None => (m[4].to_string(), m[3].to_string()),
+        })
+    }
+
+    #[test]
+    fn parses_quantities() {
+        assert_eq!(qty("2x melk"), Some(("2".into(), "melk".into())));
+        assert_eq!(qty("3 x volle melk"), Some(("3".into(), "volle melk".into())));
+        assert_eq!(qty("hagelslag x3"), Some(("3".into(), "hagelslag".into())));
+        assert_eq!(qty("kaas × 2"), Some(("2".into(), "kaas".into())));
+        assert_eq!(qty("4X brood"), Some(("4".into(), "brood".into())));
+        assert_eq!(qty("melk"), None);
+        assert_eq!(qty("7up"), None);
+        assert_eq!(qty("1607"), None);
+    }
+
+    #[test]
+    fn recognises_multipacks() {
+        assert!(multipack_re().is_match("ah halfvolle melk 6-pack"));
+        assert!(multipack_re().is_match("eieren 10 stuks"));
+        assert!(!multipack_re().is_match("ah hagelslag puur 400 g"));
+    }
+
+    fn basket() -> Value {
+        json!({"items": [
+            {"id": 1607, "quantity": 2, "product": {"title": "AH Hagelslag puur"}},
+            {"id": 42, "quantity": 1, "product": {"title": "AH Halfvolle melk"}},
+            {"id": 7, "quantity": 1, "product": {"title": "AH Volle melk"}},
+        ]})
+    }
+
+    fn ids(v: &[Value]) -> Vec<u64> {
+        v.iter().map(|i| i["id"].as_u64().unwrap()).collect()
+    }
+
+    #[test]
+    fn matches_cart_items() {
+        let b = basket();
+        assert_eq!(ids(&match_cart_items(&b, "hagel")), vec![1607]);
+        assert_eq!(ids(&match_cart_items(&b, "MELK")), vec![42, 7]);
+        assert_eq!(ids(&match_cart_items(&b, "1607")), vec![1607], "product id");
+        assert_eq!(ids(&match_cart_items(&b, "2")), vec![42], "row number");
+        assert_eq!(ids(&match_cart_items(&b, "7")), vec![7], "an id wins over a row number");
+        assert!(match_cart_items(&b, "9").is_empty());
+        assert!(match_cart_items(&b, "kaas").is_empty());
+        assert!(match_cart_items(&json!({}), "melk").is_empty());
+    }
+
+    #[test]
+    fn picks_exactly_one_cart_item() {
+        let b = basket();
+        assert_eq!(one_cart_item(&b, "halfvolle").ok().map(|i| i["id"].as_u64()), Some(Some(42)));
+        assert!(one_cart_item(&b, "volle").is_err(), "'halfvolle' contains 'volle' too");
+        assert!(one_cart_item(&b, "AH").is_err());
+        assert!(one_cart_item(&b, "kaas").is_err());
+        assert_eq!(item_title(&json!({"id": 5})), "5");
+    }
+
+    #[test]
+    fn sorts_products() {
+        let cheap = json!({"title": "B", "priceV2": {"now": {"amount": 1.0}, "unitInfo": {"price": {"amount": 9.0}}}});
+        let dear = json!({"title": "a", "priceV2": {"now": {"amount": 3.0}, "unitInfo": {"price": {"amount": 2.0}}}});
+        let unknown = json!({"title": "c"});
+        assert!(sort_key(Sort::Price, &cheap) < sort_key(Sort::Price, &dear));
+        assert!(sort_key(Sort::Price, &dear) < sort_key(Sort::Price, &unknown), "no price sorts last");
+        assert!(sort_key(Sort::PriceDesc, &dear) < sort_key(Sort::PriceDesc, &cheap));
+        assert!(sort_key(Sort::UnitPrice, &dear) < sort_key(Sort::UnitPrice, &cheap));
+        assert!(sort_key(Sort::Name, &dear) < sort_key(Sort::Name, &cheap), "case-insensitive");
+    }
+
+    #[test]
+    fn pages_a_list() {
+        let items: Vec<Value> = (0..25).map(|i| json!({"id": i})).collect();
+        let mut p = Pages::list(items, 10);
+        assert_eq!((p.total, p.pages), (25, 3));
+        assert_eq!(p.page(0).unwrap().len(), 10);
+        assert_eq!(p.page(2).unwrap().len(), 5);
+        assert_eq!(Pages::list(vec![], 10).pages, 1);
+    }
+}
