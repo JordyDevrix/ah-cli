@@ -178,8 +178,9 @@ Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the comman
 ### Store map
 
 `ah map` (or `m` on the Home screen, `:map`, or `m` in the Stores list) shows all 1,100 AH stores on a map of the
-Netherlands, with motorways, N-roads and main roads, rivers, canals and lakes, and the names of cities, towns and
-villages. More detail appears as you zoom in, and road numbers look like their signs (A2 on red, N201 on yellow).
+Netherlands, with motorways, N-roads, main roads and every town's through roads and main streets, rivers, canals
+and lakes, and the names of cities, towns, villages and streets. More detail appears as you zoom in, and road
+numbers look like their signs (A2 on red, N201 on yellow).
 It's drawn with braille characters, so it works in any terminal with a Unicode font:
 
 | Key / mouse | Does |
@@ -197,7 +198,7 @@ fetched in one request and kept for a day, so moving around the map sends nothin
 (`3584AA`) asks AH for the nearest store; everything else is found in that list or in the built-in map data.
 
 Map data: roads, water and places © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under
-the ODbL; coast and borders from Natural Earth (public domain). The map data is built into ah (about 350 KB) by
+the ODbL; coast and borders from Natural Earth (public domain). The map data is built into ah (about 1.4 MB) by
 `scripts/osm-map.py`, so using the map sends nothing to OpenStreetMap.
 
 Not available: activating personal offers (no documented call; AH assigns them to your card itself) and stock or

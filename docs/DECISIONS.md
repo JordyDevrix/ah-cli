@@ -66,11 +66,16 @@ hours.
 
 **Roads, water and places (added later the same month).** The map is easier to follow with roads, rivers and
 place names, so these come from OpenStreetMap:
-- motorways, trunk and primary roads, rivers, shipping canals and lakes;
+- motorways, trunk, primary, secondary and tertiary roads (the last two with their street names), rivers,
+  shipping canals and lakes;
 - every city, town and village.
 
 `scripts/osm-map.py` fetches them once from the Overpass API and simplifies the lines to 10–20 m. It writes them
-delta-encoded and gzipped (about 350 KB) into the binary.
+delta-encoded and gzipped (about 1.4 MB) into the binary. Segments of the same road with the same name are
+joined into one line, which keeps the 200,000 secondary and tertiary roads small.
+
+Local streets (residential and rural roads, about 616,000 in OpenStreetMap) are left out: they'd add about 10 MB
+to the binary and to every update, and over 100 MB of memory while the map is open.
 
 Natural Earth was considered and rejected: it is public domain, but at this scale it has only the big rivers and
 a rough motorway network. OpenStreetMap's ODbL asks for attribution, so the map always shows "© OpenStreetMap
@@ -78,7 +83,7 @@ contributors". The data file is a derived database under the ODbL, which is note
 itself. Using the map still sends nothing anywhere: no tiles, no requests to OpenStreetMap.
 
 Detail grows with zoom: motorways and lakes always, rivers from the first zoom step, N-roads, canals and main
-roads further in. Water is a darker blue than the supermarkets, so the stores stay visible.
+roads further in, then secondary and tertiary roads, and street names at the 500 m scale. Water is a darker blue than the supermarkets, so the stores stay visible.
 
 **Mouse.** Mouse reporting is switched on only while the map is shown, and switched off when leaving it, also
 on a crash, so the terminal's own selection and scrolling work everywhere else.

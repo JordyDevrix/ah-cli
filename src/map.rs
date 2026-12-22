@@ -83,6 +83,10 @@ enum Feat {
     Motorway,
     Trunk,
     Primary,
+    /// Provincial and town through roads.
+    Secondary,
+    /// District roads, a town's main streets.
+    Tertiary,
     River,
     Canal,
     Lake,
@@ -98,6 +102,8 @@ impl Feat {
             Feat::Trunk => 90.0,
             Feat::Canal => 150.0,
             Feat::Primary => 280.0,
+            Feat::Secondary => 400.0,
+            Feat::Tertiary => 900.0,
         }
     }
 
@@ -105,8 +111,8 @@ impl Feat {
     fn layer(self) -> u8 {
         match self {
             Feat::Lake | Feat::River | Feat::Canal => 2,
-            Feat::Primary => 3,
-            Feat::Trunk => 4,
+            Feat::Secondary | Feat::Tertiary => 3,
+            Feat::Primary | Feat::Trunk => 4,
             Feat::Motorway => 5,
         }
     }
@@ -115,13 +121,15 @@ impl Feat {
         match self {
             Feat::Lake | Feat::River | Feat::Canal => WATER_COLOR,
             Feat::Primary => "38;2;125;118;92",
+            Feat::Secondary => "38;2;105;102;90",
+            Feat::Tertiary => "38;2;78;82;92",
             Feat::Trunk => "38;2;175;130;85",
             Feat::Motorway => "38;2;200;95;85",
         }
     }
 
     fn is_road(self) -> bool {
-        matches!(self, Feat::Motorway | Feat::Trunk | Feat::Primary)
+        matches!(self, Feat::Motorway | Feat::Trunk | Feat::Primary | Feat::Secondary | Feat::Tertiary)
     }
 }
 
@@ -149,6 +157,12 @@ struct Place {
     kind: PlaceKind,
     lat: f64,
     lon: f64,
+}
+
+/// A road number like A2, N201 or S100 (shown as a sign), not a street name.
+fn is_road_number(label: &str) -> bool {
+    let mut c = label.chars();
+    matches!(c.next(), Some('A' | 'N' | 'S')) && c.next().is_some_and(|d| d.is_ascii_digit())
 }
 
 /// The roads, water and places built into ah (see `scripts/osm-map.py` for the format).
@@ -180,6 +194,8 @@ fn parse_osm(text: &str) -> (Vec<Feature>, Vec<Place>) {
         let feat = match (kind, class) {
             ("R", "m") => Feat::Motorway,
             ("R", "t") => Feat::Trunk,
+            ("R", "s") => Feat::Secondary,
+            ("R", "q") => Feat::Tertiary,
             ("R", _) => Feat::Primary,
             ("W", "r") => Feat::River,
             ("W", "c") => Feat::Canal,
@@ -365,6 +381,10 @@ const VILLAGE_COLOR: &str = "38;2;150;155;165";
 /// Darker and greyer than the supermarket blue, so stores stand out from the water.
 const WATER_COLOR: &str = "38;2;45;85;120";
 const WATER_LABEL: &str = "3;38;2;110;160;210";
+/// Street names: quiet, under everything else.
+const STREET_LABEL: &str = "38;2;120;125;135";
+/// Street names from this zoom on (the 500 m scale bar).
+const STREET_SCALE: f64 = 3_500.0;
 /// Road numbers like the signs: A-roads white on red, N-roads black on yellow.
 const MOTORWAY_SIGN: &str = "1;97;48;2;175;45;40";
 const N_ROAD_SIGN: &str = "1;30;48;2;235;195;60";
@@ -923,10 +943,23 @@ impl MapView {
     /// Road numbers like their signs, and names of rivers, canals and lakes: once each, where they fit.
     fn feature_labels(&self, cv: &mut Canvas, v: Viewport, w: f64, h: f64, on_screen: &dyn Fn(&Bounds) -> bool) {
         let mut done = std::collections::HashSet::new();
-        for f in &self.features {
+        // the most important first: they get the room
+        let rank = |f: &Feature| match f.feat {
+            Feat::Motorway => 0,
+            Feat::River | Feat::Lake | Feat::Canal => 1,
+            Feat::Trunk | Feat::Primary => 2,
+            Feat::Secondary => 3,
+            Feat::Tertiary => 4,
+        };
+        let mut order: Vec<&Feature> = self.features.iter().filter(|f| !f.label.is_empty() && on_screen(&f.bbox)).collect();
+        order.sort_by_key(|f| rank(f));
+        for f in order {
+            let numbered = is_road_number(&f.label);
             let (min_scale, style): (f64, &str) = match f.feat {
                 Feat::Motorway => (450.0, MOTORWAY_SIGN),
                 Feat::Trunk | Feat::Primary => (1_600.0, N_ROAD_SIGN),
+                Feat::Secondary | Feat::Tertiary if numbered => (1_600.0, N_ROAD_SIGN),
+                Feat::Secondary | Feat::Tertiary => (STREET_SCALE, STREET_LABEL),
                 Feat::River | Feat::Lake => (250.0, WATER_LABEL),
                 Feat::Canal => (1_600.0, WATER_LABEL),
             };
@@ -937,7 +970,7 @@ impl MapView {
             let inside: Vec<(f64, f64)> =
                 f.points.iter().map(|&(lon, lat)| v.dots_of(lat, lon, w, h)).filter(|&(x, y)| x >= 0.0 && y >= 0.0 && x < w && y < h).collect();
             let Some(&(x, y)) = inside.get(inside.len() / 2) else { continue };
-            let text = if f.feat.is_road() { format!(" {} ", f.label) } else { f.label.clone() };
+            let text = if f.feat.is_road() && numbered { format!(" {} ", f.label) } else { f.label.clone() };
             let col = (x / 2.0) as i64 - text.chars().count() as i64 / 2;
             if cv.put_spaced(col, (y / 4.0) as i64, &text, style, false, 1, false) {
                 done.insert(f.label.clone());
@@ -1441,11 +1474,31 @@ mod tests {
     }
 
     #[test]
+    fn road_numbers_are_told_from_street_names() {
+        for number in ["A2", "N201", "S100", "N44"] {
+            assert!(is_road_number(number), "{number}");
+        }
+        for name in ["Rijksstraatweg", "Noordeinde", "Annastraat", "A", "N", "Schoolstraat", ""] {
+            assert!(!is_road_number(name), "{name}");
+        }
+    }
+
+    #[test]
     fn the_built_in_osm_data_covers_the_country() {
         let (features, places) = osm();
         let count = |f: Feat| features.iter().filter(|x| x.feat == f).count();
         assert!(count(Feat::Motorway) > 100 && count(Feat::Primary) > 1000 && count(Feat::River) > 100, "roads and rivers");
         assert!(features.iter().any(|f| f.feat == Feat::Motorway && f.label == "A2"));
+        assert!(count(Feat::Secondary) > 5000 && count(Feat::Tertiary) > 10000, "a town's through roads");
+        // Wassenaar's main streets, by name
+        for street in ["Rijksstraatweg", "Lange Kerkdam"] {
+            assert!(
+                features.iter().any(|f| matches!(f.feat, Feat::Secondary | Feat::Tertiary)
+                    && f.label == street
+                    && f.points.iter().any(|&(lon, lat)| (4.35..4.45).contains(&lon) && (52.12..52.17).contains(&lat))),
+                "{street} in Wassenaar"
+            );
+        }
         assert!(places.iter().any(|p| p.name == "Amsterdam" && p.kind == PlaceKind::City));
         assert!(places.len() > 2000, "cities, towns and villages");
         assert_eq!(places[0].kind, PlaceKind::City, "biggest first");

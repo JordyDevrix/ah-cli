@@ -3,7 +3,7 @@
 
     python3 scripts/osm-map.py [DOWNLOAD_DIR]
 
-Downloads the Netherlands' motorways, trunk and primary roads, rivers, shipping canals, named lakes and
+Downloads the Netherlands' motorways, trunk, primary, secondary and tertiary roads, rivers, shipping canals, named lakes and
 cities, towns and villages from the Overpass API (once: answers are kept in DOWNLOAD_DIR, by default
 ./osm-download), simplifies the lines to about 10-20 m and writes them delta-encoded and gzipped.
 
@@ -11,7 +11,9 @@ The data is © OpenStreetMap contributors and available under the Open Database 
 https://www.openstreetmap.org/copyright. The output file is a derived database under that same license.
 
 Output: one feature a line, tab-separated:
-    R  <m|t|p>     <ref>    x,y dx,dy ...    a road: motorway, trunk, primary; ref like A2, N201
+    R  <m|t|p|s|q> <label>  x,y dx,dy ...    a road: motorway, trunk, primary, secondary, tertiary; labelled
+                                             with its number (A2, N201) or, for secondary and tertiary roads
+                                             without one, its street name
     W  <r|c|l>     <name>   x,y dx,dy ...    water: river, canal, lake outline
     P  <c|t|v>     <name>   x,y              a place: city, town, village; biggest first, so the map labels
                                              the places that matter most first
@@ -28,13 +30,15 @@ NL = 'area["ISO3166-1"="NL"][admin_level=2]->.nl;'
 QUERIES = {
     'motorway': f'[out:json][timeout:400];{NL}way["highway"~"^(motorway|trunk)$"](area.nl);out tags geom;',
     'primary': f'[out:json][timeout:400];{NL}way["highway"="primary"](area.nl);out tags geom;',
+    'secondary': f'[out:json][timeout:900][maxsize:2000000000];{NL}way["highway"="secondary"](area.nl);out tags geom;',
+    'tertiary': f'[out:json][timeout:900][maxsize:2000000000];{NL}way["highway"="tertiary"](area.nl);out tags geom;',
     'water': f'[out:json][timeout:400];{NL}(way["waterway"="river"](area.nl);way["waterway"="canal"]["CEMT"](area.nl);'
              f'way["natural"="water"]["water"~"^(lake|reservoir)$"]["name"](area.nl);'
              f'relation["natural"="water"]["water"~"^(lake|reservoir)$"]["name"](area.nl););out tags geom;',
     'places': f'[out:json][timeout:200];{NL}node["place"~"^(city|town|village)$"]["name"](area.nl);out;',
 }
 # simplification tolerance in degrees (~1e-4 is 7-11 m)
-TOLERANCE = {'m': 1.5e-4, 't': 1.5e-4, 'p': 2e-4, 'r': 2e-4, 'c': 2e-4, 'l': 2e-4}
+TOLERANCE = {'m': 1.5e-4, 't': 1.5e-4, 'p': 2e-4, 's': 1e-4, 'q': 1e-4, 'r': 2e-4, 'c': 2e-4, 'l': 2e-4}
 MIN_LAKE_KM2 = 0.4
 # the European Netherlands (the country's area in OSM includes the Caribbean islands, which the map doesn't show)
 BOX = (3.0, 50.6, 7.4, 53.8)
@@ -137,10 +141,14 @@ def area_km2(pts):
 
 def main():
     lines = []  # ((kind, class, label), points)
-    for name, kinds in (('motorway', {'motorway': 'm', 'trunk': 't'}), ('primary', {'primary': 'p'})):
+    for name, kinds in (('motorway', {'motorway': 'm', 'trunk': 't'}), ('primary', {'primary': 'p'}),
+                        ('secondary', {'secondary': 's'}), ('tertiary', {'tertiary': 'q'})):
         for el in download(name)['elements']:
-            cls = kinds.get(el.get('tags', {}).get('highway'))
-            ref = el.get('tags', {}).get('ref', '').split(';')[0].replace(' ', '')
+            tags = el.get('tags', {})
+            cls = kinds.get(tags.get('highway'))
+            ref = tags.get('ref', '').split(';')[0].replace(' ', '')
+            if cls in ('s', 'q') and not ref[:1] in ('A', 'N', 'S'):
+                ref = tags.get('name', '').replace('\t', ' ')  # a town's road: its street name
             if cls and len(el.get('geometry', [])) > 1:
                 lines.append((('R', cls, ref), geometry(el)))
     for el in download('water')['elements']:
