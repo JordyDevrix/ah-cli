@@ -22,10 +22,11 @@ cart, but nothing from anyone's account.
 | Access and refresh token | `~/.config/ah-cli/session.json` (macOS: `~/Library/Application Support/ah-cli`) | File mode 600, written atomically |
 | Bonuskaart number | `~/.config/ah-cli/card.json` | File mode 600, written atomically |
 | Anonymous token | `~/.cache/ah-cli/anonymous.json` | File mode 600 |
-| Shell history | `~/.cache/ah-cli/history` | The user's cache directory |
+| Shell history (older versions only; no longer written) | `~/.cache/ah-cli/history` | The user's cache directory |
 | Category lists | `~/.cache/ah-cli/*.json` | Public data |
+| Cached answers: searches, products, offers, suggestions | `~/.cache/ah-cli/api/` | File mode 600. Offers can be personal when logged in, so the cache is cleared at login and logout. The cart and account data are never cached on disk. |
 
-`ah logout` deletes the login tokens and the card number. `ah card --forget` deletes only the card number.
+`ah logout` deletes the login tokens, the card number and the cached answers. `ah card --forget` deletes only the card number.
 Nothing is stored anywhere else, and the repository contains no tokens, keys or personal data.
 
 ## What leaves the machine

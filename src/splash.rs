@@ -133,15 +133,15 @@ fn text_lines() -> Vec<Vec<(String, &'static str)>> {
         vec![("Unofficial solo project: not made,".into(), DIM)],
         vec![("maintained or sponsored by Albert Heijn".into(), DIM)],
         vec![],
-        cmd("search hagelslag", "search products"),
-        cmd("bonus", "this week's offers"),
-        cmd("cart add brood --bonus", "add the best deal"),
-        cmd("cart", "your cart"),
-        cmd("card", "your Bonuskaart barcode"),
-        cmd("help", "everything else"),
+        cmd("1 – 6", "search, offers, cart, categories, card, account"),
+        cmd("↑↓  ←→  Enter", "select, page, open"),
+        cmd("+  -", "add to or take from your cart"),
+        cmd("/", "search"),
+        cmd(":", "a command: :search kaas, :add 2x melk"),
+        cmd("?", "all keys"),
         vec![],
-        vec![("Tab completes commands, --options and product names".into(), DIM)],
-        vec![("● logged in · ○ anonymous · exit or Ctrl-D to leave".into(), DIM)],
+        vec![("Or from your shell: ah search \"bananen brood\"".into(), DIM)],
+        vec![("Esc goes back · q or Ctrl-C quits".into(), DIM)],
     ]
 }
 
@@ -351,6 +351,39 @@ pub fn play() {
     let _ = out.flush();
 }
 
+/// Play the animation centred on the full screen (the app's alternate screen, already in raw mode), then
+/// hold the last frame for a moment. Any key skips it.
+pub fn play_fullscreen() {
+    if !animate() {
+        return;
+    }
+    let cart_w = cart_rows().first().map(|r| r.chars().count()).unwrap_or(0);
+    let done = Scene::done().draw(true);
+    let (w, h) = terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 24));
+    let top = h.saturating_sub(done.len()) / 2;
+    let left = " ".repeat(w.saturating_sub(done.iter().map(|l| ui::width(l)).max().unwrap_or(0)) / 2);
+    let show = |f: usize| {
+        let mut lines = vec![String::new(); top];
+        lines.extend(Scene::at(f, cart_w).draw(true).into_iter().map(|l| format!("{left}{l}")));
+        crate::tui::draw(&lines);
+    };
+    let key_within = |d: std::time::Duration| {
+        event::poll(d).unwrap_or(false) && matches!(event::read(), Ok(Event::Key(k)) if k.kind == KeyEventKind::Press)
+    };
+    let started = Instant::now();
+    let mut f = 0;
+    while f < LAST_FRAME {
+        show(f);
+        let next = started + FRAME * (f as u32 + 1);
+        if key_within(next.saturating_duration_since(Instant::now())) {
+            return;
+        }
+        f = ((started.elapsed().as_millis() / FRAME.as_millis()) as usize).max(f + 1).min(LAST_FRAME);
+    }
+    show(LAST_FRAME);
+    key_within(std::time::Duration::from_millis(900));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,14 +406,14 @@ mod tests {
         assert!(w.contains("Unofficial solo project"));
         assert!(w.contains("sponsored by Albert Heijn"));
         assert!(w.contains("ah-cli"));
-        assert!(w.contains("exit or Ctrl-D"), "no text lines dropped");
+        assert!(w.contains("Ctrl-C quits"), "no text lines dropped");
     }
 
     #[test]
     fn both_layouts_show_everything() {
         for side in [true, false] {
             let all = plain(Scene::done().draw(side)).join("\n");
-            assert!(all.contains("everything else"));
+            assert!(all.contains("all keys"));
             assert!(all.contains("▮") && all.contains("◆"), "groceries in the basket");
             assert!(all.contains("++++"));
         }

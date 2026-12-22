@@ -17,13 +17,15 @@ const USER_AGENT: &str = "Appie/8.22.3";
 #[derive(Debug)]
 pub enum ApiError {
     Auth(String),
+    /// AH can't be reached, has a problem, or asked us to slow down: cached data may stand in.
+    Unavailable(String),
     Other(String),
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApiError::Auth(m) | ApiError::Other(m) => f.write_str(m),
+            ApiError::Auth(m) | ApiError::Unavailable(m) | ApiError::Other(m) => f.write_str(m),
         }
     }
 }
@@ -75,14 +77,42 @@ pub fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
 
 // ------------------------------------------------------------------------- HTTP
 
+/// One agent for the whole process, so connections to api.ah.nl are reused (keep-alive).
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::Agent::config_builder().http_status_as_error(false).build().into())
+}
+
+fn cooldown_file() -> PathBuf {
+    cache_dir().join("cooldown")
+}
+
+/// When AH answered "too many requests", no request is sent until this time (shared by all processes).
+fn cooldown_until() -> f64 {
+    fs::read_to_string(cooldown_file()).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0.0)
+}
+
+/// The GraphQL field a request asks for (`productSearch`, `basket`, …), for the request log.
+fn operation(path: &str, payload: Option<&Value>) -> String {
+    let q = payload.and_then(|p| p["query"].as_str()).unwrap_or("");
+    let body = q.find('{').map(|i| &q[i + 1..]).unwrap_or("");
+    let field: String = body.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    if field.is_empty() { path.split('?').next().unwrap_or(path).to_string() } else { format!("{path} {field}") }
+}
+
 fn http(method: &str, path: &str, payload: Option<&Value>, token: Option<&str>, timeout: f64) -> Result<Value> {
+    let what = operation(path, payload);
+    let until = cooldown_until();
+    if until > now() {
+        crate::cache::log(&format!("held back {what}: cooling down"));
+        return Err(ApiError::Unavailable(format!(
+            "AH asked to slow down; ah sends nothing until {}",
+            crate::cache::clock(until)
+        )));
+    }
     let url = if path.starts_with("http") { path.to_string() } else { format!("{API}{path}") };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs_f64(timeout)))
-        .http_status_as_error(false)
-        .build()
-        .into();
     let auth = token.map(|t| format!("Bearer {t}"));
+    let timeout = Some(Duration::from_secs_f64(timeout));
     macro_rules! headers {
         ($req:expr) => {{
             let mut r = $req
@@ -93,23 +123,45 @@ fn http(method: &str, path: &str, payload: Option<&Value>, token: Option<&str>, 
             if let Some(a) = &auth {
                 r = r.header("Authorization", a);
             }
-            r
+            r.config().timeout_global(timeout).build()
         }};
     }
+    let started = std::time::Instant::now();
     let res = if method == "GET" {
-        headers!(agent.get(&url)).call()
+        headers!(agent().get(&url)).call()
     } else {
         let body = payload.map(|p| p.to_string()).unwrap_or_default();
-        headers!(agent.post(&url)).send(body.as_bytes())
+        headers!(agent().post(&url)).send(body.as_bytes())
     };
-    let mut resp = res.map_err(|e| ApiError::Other(format!("Could not reach api.ah.nl: {e}")))?;
+    let mut resp = match res {
+        Ok(r) => r,
+        Err(e) => {
+            crate::cache::log(&format!("{method} {what} failed: {e}"));
+            return Err(ApiError::Unavailable(format!("Could not reach api.ah.nl: {e}")));
+        }
+    };
     let status = resp.status().as_u16();
+    crate::cache::log(&format!("{method} {what} {status} {}ms", started.elapsed().as_millis()));
+    if status == 429 {
+        let wait = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(60.0)
+            .clamp(10.0, 900.0);
+        let _ = fs::create_dir_all(cache_dir());
+        let _ = fs::write(cooldown_file(), (now() + wait).to_string());
+        return Err(ApiError::Unavailable(format!(
+            "AH asked to slow down; ah sends nothing for {wait:.0} seconds"
+        )));
+    }
     let mut bytes = resp
         .body_mut()
         .with_config()
         .limit(100 * 1024 * 1024)
         .read_to_vec()
-        .map_err(|e| ApiError::Other(format!("Reading response failed: {e}")))?;
+        .map_err(|e| ApiError::Unavailable(format!("Reading response failed: {e}")))?;
     if bytes.starts_with(&[0x1f, 0x8b]) {
         // the API gzips regardless of Accept-Encoding
         let mut out = Vec::new();
@@ -128,6 +180,9 @@ fn http(method: &str, path: &str, payload: Option<&Value>, token: Option<&str>, 
     };
     if status == 401 {
         return Err(ApiError::Auth(msg()));
+    }
+    if status >= 500 {
+        return Err(ApiError::Unavailable(format!("AH's servers answered HTTP {status}")));
     }
     if status >= 400 {
         return Err(ApiError::Other(format!("HTTP {status}: {}", msg())));
@@ -157,12 +212,22 @@ pub fn exchange_code(code: &str) -> Result<()> {
     if data["access_token"].as_str().is_none() {
         return Err(ApiError::Auth("Login failed: no token returned".into()));
     }
+    forget_cached();
     write_private(&session_file(), &with_expiry(data).to_string()).map_err(|e| ApiError::Other(e.to_string()))
+}
+
+/// Forget cached answers and the remembered cart (they belong to the previous account or session).
+pub fn forget_cached() {
+    crate::cache::clear();
+    if let Ok(mut b) = BASKET.lock() {
+        *b = None;
+    }
 }
 
 pub fn logout() {
     let _ = fs::remove_file(session_file());
     forget_card();
+    forget_cached();
 }
 
 pub fn extract_code(text: &str) -> Option<String> {
@@ -316,22 +381,18 @@ pub fn search(p: &SearchParams, page: u64, size: u64) -> Result<SearchPage> {
     if !p.properties.is_empty() {
         input["properties"] = json!(p.properties.join(","));
     }
-    let key = search_key(&input);
-    if let Some(hit) = search_cache().get(&key) {
-        return Ok(hit);
-    }
-    let q = format!(
-        "query($i: ProductSearchInput!) {{ productSearch(input: $i) {{ page {{ totalElements totalPages }} products {{ {PRODUCT_FIELDS} }} }} }}"
-    );
-    let d = gql(&q, json!({"i": input}))?;
-    let r = &d["productSearch"];
-    let page = SearchPage {
+    let key = crate::cache::key(&crate::cache::SEARCH, &json!(search_key(&input)));
+    let r = crate::cache::get(&crate::cache::SEARCH, &key, || {
+        let q = format!(
+            "query($i: ProductSearchInput!) {{ productSearch(input: $i) {{ page {{ totalElements totalPages }} products {{ {PRODUCT_FIELDS} }} }} }}"
+        );
+        Ok(gql(&q, json!({"i": input}))?["productSearch"].clone())
+    })?;
+    Ok(SearchPage {
         total: r["page"]["totalElements"].as_u64().unwrap_or(0),
         total_pages: r["page"]["totalPages"].as_u64().unwrap_or(0),
         products: r["products"].as_array().cloned().unwrap_or_default(),
-    };
-    search_cache().put(key, page.clone());
-    Ok(page)
+    })
 }
 
 /// The cache key of a search: its input, with the query's case and spacing normalised.
@@ -343,45 +404,13 @@ fn search_key(input: &Value) -> String {
     k.to_string()
 }
 
-/// Recent search results in memory, so paging back, retyping a search or sorting again doesn't ask
-/// AH's servers again. Short-lived: prices and offers change.
-pub struct SearchCache {
-    entries: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, SearchPage)>>,
-}
-
-const SEARCH_TTL: Duration = Duration::from_secs(5 * 60);
-const SEARCH_CACHE_MAX: usize = 300;
-
-impl SearchCache {
-    fn get(&self, key: &str) -> Option<SearchPage> {
-        let map = self.entries.lock().ok()?;
-        map.get(key).filter(|(t, _)| t.elapsed() < SEARCH_TTL).map(|(_, p)| p.clone())
-    }
-
-    fn put(&self, key: String, page: SearchPage) {
-        let Ok(mut map) = self.entries.lock() else { return };
-        map.retain(|_, (t, _)| t.elapsed() < SEARCH_TTL);
-        if map.len() >= SEARCH_CACHE_MAX
-            && let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-        map.insert(key, (std::time::Instant::now(), page));
-    }
-}
-
-fn search_cache() -> &'static SearchCache {
-    static CACHE: std::sync::OnceLock<SearchCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| SearchCache { entries: Default::default() })
-}
-
 pub fn product(id: u64) -> Option<Value> {
     let q = format!(
         "query($id: Int!) {{ product(id: $id) {{ {PRODUCT_FIELDS} category summary highlights
            taxonomies {{ id name }} imagePack {{ large {{ url }} }} }} }}"
     );
-    let d = gql(&q, json!({"id": id})).ok()?;
-    let p = d["product"].clone();
+    let key = crate::cache::key(&crate::cache::PRODUCT, &json!({"product": id}));
+    let p = crate::cache::get(&crate::cache::PRODUCT, &key, || Ok(gql(&q, json!({"id": id}))?["product"].clone())).ok()?;
     (!p.is_null()).then_some(p)
 }
 
@@ -391,8 +420,9 @@ pub fn products(ids: &[u64]) -> Result<Vec<Value>> {
     }
     let q = format!("query($i: [ProductsInput!]!) {{ products(productsInput: $i) {{ {PRODUCT_FIELDS} }} }}");
     let input: Vec<Value> = ids.iter().map(|i| json!({"id": i})).collect();
-    let d = gql(&q, json!({"i": input}))?;
-    Ok(d["products"].as_array().cloned().unwrap_or_default().into_iter().filter(|p| !p.is_null()).collect())
+    let key = crate::cache::key(&crate::cache::PRODUCT, &json!({"products": ids}));
+    let d = crate::cache::get(&crate::cache::PRODUCT, &key, || Ok(gql(&q, json!({"i": input}))?["products"].clone()))?;
+    Ok(d.as_array().cloned().unwrap_or_default().into_iter().filter(|p| !p.is_null()).collect())
 }
 
 fn urlencode(s: &str) -> String {
@@ -410,7 +440,8 @@ pub fn suggestions(text: &str, timeout: f64) -> Vec<String> {
         return vec![];
     }
     let path = format!("/mobile-services/product/search/v2/suggestions?query={}", urlencode(text));
-    authed("GET", &path, None, timeout)
+    let key = crate::cache::key(&crate::cache::SUGGEST, &json!(text.trim().to_lowercase()));
+    crate::cache::get(&crate::cache::SUGGEST, &key, || authed("GET", &path, None, timeout))
         .ok()
         .and_then(|d| d["suggestions"].as_array().cloned())
         .unwrap_or_default()
@@ -432,7 +463,8 @@ pub fn categories(query: &str) -> Result<Vec<Category>> {
     if !query.is_empty() {
         path.push_str(&format!("&query={}", urlencode(query)));
     }
-    let d = authed("GET", &path, None, 20.0)?;
+    let key = crate::cache::key(&crate::cache::FACETS, &json!(query.trim().to_lowercase()));
+    let d = crate::cache::get(&crate::cache::FACETS, &key, || authed("GET", &path, None, 20.0))?;
     let filters = d["filters"].as_array().cloned().unwrap_or_default();
     Ok(filters
         .iter()
@@ -469,7 +501,9 @@ pub fn bonus_segments() -> Result<Vec<Value>> {
         price { now { amount } was { amount } }
         discountLabels { code defaultDescription }
     } }";
-    Ok(gql(q, json!({}))?["bonusSegments"].as_array().cloned().unwrap_or_default())
+    let key = crate::cache::key(&crate::cache::OFFERS, &json!("bonusSegments"));
+    let d = crate::cache::get(&crate::cache::OFFERS, &key, || Ok(gql(q, json!({}))?["bonusSegments"].clone()))?;
+    Ok(d.as_array().cloned().unwrap_or_default())
 }
 
 pub fn member() -> Option<Value> {
@@ -512,11 +546,67 @@ pub fn member_name(m: &Value) -> String {
         .join(" ")
 }
 
-pub fn basket() -> Result<Value> {
-    Ok(gql(&format!("{{ basket {{ {} }} }}", basket_fields()), json!({}))?["basket"].clone())
+// ------------------------------------------------------------------------- cart
+
+/// The cart as last seen by this process, and when. Every cart change returns the new cart, so this is
+/// usually current. Kept in memory only: it's personal, and may change in the AH app at any moment.
+static BASKET: std::sync::Mutex<Option<(f64, Value)>> = std::sync::Mutex::new(None);
+
+/// How old the remembered cart may be before an action that changes the cart uses it.
+const BASKET_FOR_CHANGES: f64 = 20.0;
+/// How old it may be for display only (the shell prompt, "2 in your cart").
+const BASKET_FOR_DISPLAY: f64 = 300.0;
+
+fn remember_basket(b: &Value) {
+    if let Ok(mut m) = BASKET.lock() {
+        *m = Some((now(), b.clone()));
+    }
 }
 
+fn remembered_basket(max_age: f64) -> Option<Value> {
+    if crate::cache::fresh_requested() {
+        return None;
+    }
+    let m = BASKET.lock().ok()?;
+    m.as_ref().filter(|(t, _)| now() - t < max_age).map(|(_, b)| b.clone())
+}
+
+/// The cart, remembered for a few seconds (for actions that change it).
+pub fn basket() -> Result<Value> {
+    if let Some(b) = remembered_basket(BASKET_FOR_CHANGES) {
+        crate::cache::log("cache basket");
+        return Ok(b);
+    }
+    basket_refresh()
+}
+
+/// The cart, for showing only: may be a few minutes old.
+pub fn basket_for_display() -> Result<Value> {
+    if let Some(b) = remembered_basket(BASKET_FOR_DISPLAY) {
+        crate::cache::log("cache basket");
+        return Ok(b);
+    }
+    basket_refresh()
+}
+
+/// The cart, always fetched.
+pub fn basket_refresh() -> Result<Value> {
+    let b = gql(&format!("{{ basket {{ {} }} }}", basket_fields()), json!({}))?["basket"].clone();
+    remember_basket(&b);
+    Ok(b)
+}
+
+/// The summary of the cart as last seen by this process, however old (for the app's header).
+pub fn remembered_summary() -> Option<Value> {
+    BASKET.lock().ok()?.as_ref().map(|(_, b)| b["summary"].clone())
+}
+
+/// Quantity and total for the app's header: from the remembered cart when there is one.
 pub fn basket_summary(timeout: f64) -> Result<Value> {
+    if let Some(b) = remembered_basket(BASKET_FOR_DISPLAY) {
+        crate::cache::log("cache basket summary");
+        return Ok(b["summary"].clone());
+    }
     let d = gql_timeout("{ basket { summary { quantity price { totalPrice { amount } } } } }", json!({}), timeout)?;
     Ok(d["basket"]["summary"].clone())
 }
@@ -531,6 +621,7 @@ fn basket_mutation(name: &str, items: &[(u64, i64)]) -> Result<Value> {
     if r["status"] != "SUCCESS" {
         return Err(ApiError::Other(format!("Updating the cart failed ({})", r["status"])));
     }
+    remember_basket(&r["result"]);
     Ok(r["result"].clone())
 }
 
@@ -686,23 +777,6 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, search_key(&json!({"query": "hagelslag puur", "page": 1, "size": 20})));
         assert_ne!(a, search_key(&json!({"query": "hagelslag puur", "page": 0, "size": 20, "bonus": "ALL"})));
-    }
-
-    #[test]
-    fn search_cache_keeps_recent_results_and_is_bounded() {
-        let cache = SearchCache { entries: Default::default() };
-        let page = |n: u64| SearchPage { total: n, total_pages: 1, products: vec![] };
-        assert!(cache.get("a").is_none());
-        cache.put("a".into(), page(1));
-        assert_eq!(cache.get("a").map(|p| p.total), Some(1));
-        for i in 0..SEARCH_CACHE_MAX + 10 {
-            cache.put(format!("k{i}"), page(i as u64));
-        }
-        assert!(cache.entries.lock().unwrap().len() <= SEARCH_CACHE_MAX);
-        assert!(cache.get("a").is_none(), "the oldest entry made room");
-        // expired entries are not served
-        cache.entries.lock().unwrap().insert("old".into(), (std::time::Instant::now() - SEARCH_TTL, page(9)));
-        assert!(cache.get("old").is_none());
     }
 
     #[test]

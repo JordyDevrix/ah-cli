@@ -4,6 +4,88 @@ Each entry gives the choice, the reason, and the alternatives that were consider
 
 ---
 
+## 14. + and - in the app are batched (December 2026)
+
+**Choice.** Pressing `+` or `-` updates the screen at once, but the change goes to AH only 0.6 s after the
+last press, as one request with the final quantity: `basketItemsUpdate` for products already in the cart,
+`basketItemsAdd` for new ones. Changes still waiting are sent before anything that reads the cart or leaves
+the view (Enter, Esc, another view, quitting). Moving the selection doesn't send them, so a few products can
+go together in one request.
+
+**Why.** Pressing `+` five times used to send five requests one after another, each waiting for the last.
+Both cart mutations take a list of products with quantities (verified against the live API), so one
+request does the same. Sending the final quantity instead of "one more" also means a repeated request
+can't add anything twice.
+
+**Trade-off.** A change that fails (out of stock, offline) is reported after the pause instead of on the key
+press. The message then says the cart was not updated, and the cart view goes back to what AH has.
+
+**Alternatives considered.**
+- *Send each press but don't wait for it.* Still one request per press, and the answers could arrive out of
+  order.
+- *A longer pause.* Fewer requests for slow pressers, but a slower confirmation for everyone. 0.6 s is about
+  the search pause (decision 11).
+
+---
+
+## 13. A full-screen app instead of a line-based shell (December 2026)
+
+**Choice.** `ah` with no arguments opens a full-screen app in the style of k9s instead of a shell where
+you type commands. Views (search, offers, cart, categories, Bonuskaart, account) sit on the number keys,
+Esc goes back, `:` opens a short command line for the few things that are quicker to type
+(`:add 2x melk, kaas`), and `?` lists every key. Commands typed in your own shell (`ah search "bananen
+brood"`, `ah cart`, …) open the app at that view, the way `kubectl` and `k9s -c` relate.
+
+**Why.**
+- Shopping is mostly browsing: moving through results, offers and the cart. That works better with arrow
+  keys than with retyped commands, and the full-screen lists already existed.
+- One way in for everything. The typed commands didn't go away. They are the same commands as before, and
+  scripts and pipes still get plain text (decision 2).
+- A header that is always visible shows what a shell prompt used to (login state, cart total) plus the
+  bonus week, without asking AH again on every redraw: the cart total comes from the last cart answer
+  (decision 12).
+
+**How.** Every view returns an `Exit` (back, quit, or another view), and `app::run` is the only place that
+decides what opens next. Views don't call each other, apart from nested ones (an offer's products, a
+product page), which add a breadcrumb. The header is left out on terminals under 84 × 22 so that small
+windows still have room for the list.
+
+**Alternatives considered.**
+- *Keep the shell next to the app.* Two interactive modes to learn and maintain, for little gain: typed
+  commands are covered by `:` and by the plain `ah …` commands.
+- *A TUI framework (ratatui).* More capable, but the views already draw with a few small functions, and a
+  framework would have meant rewriting all of them for a mostly visual change.
+
+---
+
+## 12. Cache everything that is public, nothing that is personal (December 2026)
+
+**Choice.** A cache layer (`src/cache.rs`) in memory and on disk, shared by every `ah` process. Each kind of
+data has its own lifetime (search 1 h, products and offers 6 h, suggestions 7 days), and everything with
+prices or offers also expires when a new bonus week starts. The cart lives in memory only and is reused
+from the answer of the last cart change.
+
+Other parts of the same change:
+
+- One HTTPS connection per process.
+- A shared cooldown after `429`.
+- Older cached data, labelled, when AH can't be reached.
+- `--fresh`, Ctrl-R, and a request log anyone can switch on.
+
+**Why.** The aim is that nothing is asked twice. Measured in a clean profile:
+
+- Six common commands run twice: 13 requests without the cache, 7 with it. The second round sends none.
+- A live-search session plus a repeat later: 16 searches without the cache, 7 with it.
+
+Labelling cached prices and offering Ctrl-R keeps it honest for the user.
+
+**Rejected:**
+
+- **Prefetching likely pages:** fewer waits, but more requests.
+- **Caching the cart on disk:** personal, and it changes in the app.
+- **A shared cache across users:** a server, and personal data in it.
+- **Caching past the bonus week:** wrong prices for the new week.
+
 ## 11. Live search: a pause, a gap and a minimum length (December 2026)
 
 **Choice.** Search 0.5 s after the last key press, never sooner than 1 s after the previous search, and only
@@ -17,16 +99,10 @@ measured in a pseudo-terminal, down from 8–9. Fast typing sends 1.
 while typing (AH's search ranks and matches words in ways a substring filter can't reproduce, so the results
 would be wrong).
 
-## 10. An in-memory search cache, not a disk cache (December 2026)
+## 10. An in-memory search cache (December 2026, replaced by 12)
 
-**Choice.** Cache search results in memory for 5 minutes, at most 300 entries, keyed on the normalised query,
-filters, page and size.
-
-**Why.** Nearly all repeat searches happen within one session: paging back, backspacing, re-sorting. Memory
-covers that without leaving files around. A short lifetime keeps prices and offers current.
-
-**Rejected.** A disk cache for searches (stale prices across days, files to clean up). Caching the cart (the
-user may change it in the app at the same moment).
+**Choice.** Cache search results in memory for 5 minutes. Superseded by the general cache of decision 12,
+which added disk, the bonus-week expiry that made a longer lifetime safe, and cached-price labels.
 
 ## 9. At most 2 requests in flight (December 2026)
 
@@ -51,11 +127,12 @@ first digit is encoded and then decoded back again.
 
 ## 7. An animated welcome that stays out of the way (December 2026)
 
-**Choice.** A ~1.3 s animation when the interactive shell starts.
+**Choice.** A ~1.3 s animation when the app starts (`ah` with no arguments), centred on the screen, with the
+last frame held for under a second.
 
 **Why.** A small touch of character for a tool people open often, kept polite:
 
-- Any key skips it, and the key isn't passed on to the shell.
+- Any key skips it, and the key isn't passed on to the app.
 - `AH_NO_SPLASH=1` turns it off.
 - It only plays in a colour terminal that is large enough. Otherwise the static banner appears.
 - Every frame has the same height, so it redraws in place without scrolling.
@@ -77,7 +154,8 @@ Heijn, appears in:
 
 - the README and the documentation
 - `ah --help`
-- the shell's welcome screen
+- the welcome screen
+- the app's header ("unofficial" next to the version, on every screen)
 - the login steps
 - the installer
 - the package metadata

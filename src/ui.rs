@@ -20,6 +20,8 @@ pub const ITALIC: &str = "3";
 pub const STRIKE: &str = "38;5;246;9";
 pub const GREEN: &str = "1;32";
 pub const YELLOW: &str = "1;33";
+/// Notes that data isn't current.
+pub const YELLOW_DIM: &str = "38;2;220;180;90";
 pub const RED: &str = "1;31";
 pub const UNDERLINE_BLUE: &str = "4;38;2;0;160;226";
 /// Softer blue for frames and rules.
@@ -103,7 +105,19 @@ pub fn width(s: &str) -> usize {
     UnicodeWidthStr::width(strip(s).as_str())
 }
 
+/// A width to lay out for instead of the terminal's (inside the app's frame); 0: none.
+static WIDTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Lay tables and panels out for `width` columns (None: the terminal's width).
+pub fn set_width(width: Option<usize>) {
+    WIDTH.store(width.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn term_width() -> usize {
+    let w = WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+    if w > 0 {
+        return w;
+    }
     if let Some(w) = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()) {
         return w;
     }
@@ -542,6 +556,24 @@ pub fn cart_table(b: &Value, items: &[Value], start: usize) -> String {
         );
     }
     out
+}
+
+/// Product categories, numbered from `start`.
+pub fn category_table(cats: &[Value], start: usize) -> String {
+    let cols = [col("#", Align::Right), flex("Category"), col("Products", Align::Right), col("ID", Align::Right)];
+    let rows = cats
+        .iter()
+        .enumerate()
+        .map(|(i, cat)| {
+            vec![
+                c((start + i).to_string(), DIM).into(),
+                Cell::Plain(cat["name"].as_str().unwrap_or("").to_string(), ""),
+                c(cat["count"].as_u64().map(|n| n.to_string()).unwrap_or_default(), DIM).into(),
+                c(cat["id"].as_str().unwrap_or(""), BLUE).into(),
+            ]
+        })
+        .collect();
+    table(None, &cols, rows, None)
 }
 
 pub fn segment_table(segs: &[Value], start: usize, caption: Option<&str>) -> String {

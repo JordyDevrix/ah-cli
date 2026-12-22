@@ -2,7 +2,9 @@
 //! endorsed or sponsored by Albert Heijn.
 
 mod api;
+mod app;
 mod barcode;
+mod cache;
 mod commands;
 mod complete;
 mod login;
@@ -18,7 +20,7 @@ use clap_complete::engine::ArgValueCompleter;
 /// Shown in `ah --help`, the shell's welcome and the login steps.
 pub const UNOFFICIAL: &str = "Unofficial solo project, not made, maintained or sponsored by Albert Heijn";
 
-const AFTER_HELP: &str = "Run `ah` without arguments for the interactive shell. Shell completion: `ah completion --install`.\n\n\
+const AFTER_HELP: &str = "Run `ah` without arguments for the full-screen app (keys: 1–6 views, : commands, ? help). Shell completion: `ah completion --install`.\n\n\
 ah-cli is an unofficial solo project. It is not made, maintained, endorsed or sponsored by Albert Heijn \
 and is not affiliated with Albert Heijn B.V. or Ahold Delhaize. \"Albert Heijn\" and \"AH\" are their trademarks. \
 Licensed under the AGPL-3.0-or-later.";
@@ -46,6 +48,10 @@ fn styles() -> Styles {
 pub struct Cli {
     #[command(subcommand)]
     pub cmd: Option<Cmd>,
+    /// Ask AH again instead of using cached results (they're kept for up to an hour, until the next
+    /// bonus week for prices and offers)
+    #[arg(long, global = true)]
+    pub fresh: bool,
 }
 
 #[derive(Subcommand)]
@@ -123,7 +129,8 @@ pub enum Cmd {
         #[arg(long)]
         install: bool,
     },
-    /// Interactive shell with completion and history (also: `ah` with no arguments)
+    /// The full-screen app (same as `ah` with no arguments)
+    #[command(visible_alias = "ui", hide = true)]
     Shell,
     /// Play the welcome animation
     #[command(hide = true)]
@@ -308,10 +315,11 @@ pub fn fail(msg: &str) -> Exit {
 
 pub fn run(cli: Cli) -> CmdResult {
     use commands as c;
+    cache::set_fresh(cli.fresh);
     match cli.cmd {
         None => {
             if shell::interactive() {
-                shell::repl()
+                app::run(app::View::Home)
             } else {
                 Cli::command().print_help().ok();
                 Ok(())
@@ -351,7 +359,7 @@ pub fn run(cli: Cli) -> CmdResult {
         Some(Cmd::Whoami) => login::whoami(),
         Some(Cmd::Card { number, forget }) => c::card(number, forget),
         Some(Cmd::Completion { shell, install }) => complete::completion_cmd(shell, install),
-        Some(Cmd::Shell) => shell::repl(),
+        Some(Cmd::Shell) => app::run(app::View::Home),
         Some(Cmd::Splash) => {
             splash::play();
             Ok(())

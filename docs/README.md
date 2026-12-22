@@ -19,9 +19,15 @@ before using or reviewing it, including people at Albert Heijn or Ahold Delhaize
 
 - **Your account, your data.** ah-cli acts for one person, with their own login, like the AH app does on
   their phone. It shows AH's data to that person and does not store, republish or resell it.
-- **Light on AH's servers.** Live search waits for a pause in typing, needs at least 2 letters and sends at most
-  one search a second. Results are cached in memory for 5 minutes, slow-changing lists are cached on disk for
-  hours, and nothing retries in a loop. See [Use of the AH API](API_USAGE.md#how-many-requests).
+- **Light on AH's servers.** The same question is not asked twice while the cached answer is still good:
+  - Answers are cached in memory and on disk, with lifetimes per kind of data, and expire when a new bonus week
+    starts.
+  - Live search waits for a pause in typing, needs at least 2 letters and sends at most one search a second.
+  - After a `429`, nothing is sent until AH's cooldown has passed.
+  - Nothing retries in a loop.
+
+  Measured: repeating six common commands sends no requests at all. See
+  [Use of the AH API](API_USAGE.md#how-many-requests).
 - **No AH code, documents or artwork.** The API was mapped from the outside. The app was not decompiled. The
   repository contains no AH logo, and the banner is original art.
 - **No password handling.** You log in on AH's own website. ah-cli only receives the one-time login code that

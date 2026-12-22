@@ -8,6 +8,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::api::{self, SearchParams};
+use crate::app::{self, OfferFilter, SearchStart, View};
 use crate::shell::{interactive, prompt};
 use crate::ui::{self, BLUE, BOLD, DIM, GREEN, c};
 use crate::{BonusArgs, CmdResult, Exit, SearchArgs, Sort, barcode, complete, fail, tui};
@@ -72,6 +73,13 @@ impl Pages {
         Pages { src: Source::List(items), size, total, pages: total.div_ceil(size).max(1) }
     }
 
+    /// Drop results kept for sorting, so the next page is fetched again (refresh).
+    pub fn forget(&mut self) {
+        if let Source::Search { all, .. } = &mut self.src {
+            *all = None;
+        }
+    }
+
     pub fn page(&mut self, n: u64) -> api::Result<Vec<Value>> {
         let size = self.size;
         let slice = |v: &Vec<Value>| v.iter().skip((n * size) as usize).take(size as usize).cloned().collect();
@@ -129,8 +137,12 @@ impl Pages {
 
 /// Print one page of products, for pipes and scripts (interactive terminals get the full-screen list).
 fn print_page(pages: &mut Pages, title: &str, page: u64) -> CmdResult {
+    let _ = crate::cache::take_source();
     let items = pages.page(page)?;
-    let caption = format!("page {}/{} · {} results", page + 1, pages.pages, pages.total);
+    let mut caption = format!("page {}/{} · {} results", page + 1, pages.pages, pages.total);
+    if let Some(note) = crate::cache::source_note(crate::cache::take_source()) {
+        caption += &format!(" · {}", note.replace(" · Ctrl-R refreshes", " · --fresh refreshes"));
+    }
     if items.is_empty() {
         print!("{}", ui::panel(&[c("No products found.", DIM)], Some(title)));
     } else {
@@ -140,13 +152,6 @@ fn print_page(pages: &mut Pages, title: &str, page: u64) -> CmdResult {
 }
 
 /// Full-screen view for as long as `f` runs.
-fn full_screen<T>(f: impl FnOnce() -> T) -> Result<T, Exit> {
-    let screen = tui::Screen::enter().map_err(|e| fail(&format!("Can't use the terminal: {e}")))?;
-    let out = f();
-    drop(screen);
-    Ok(out)
-}
-
 // ------------------------------------------------------------------------- bonus card
 
 pub fn card(number: Option<String>, forget: bool) -> CmdResult {
@@ -155,9 +160,20 @@ pub fn card(number: Option<String>, forget: bool) -> CmdResult {
         ui::success("Forgot the card number.");
         return Ok(());
     }
+    let (digits, note) = card_number(number).map_err(|e| fail(&e))?;
+    if !interactive() {
+        println!("{}", digits.iter().map(|d| char::from(b'0' + d)).collect::<String>());
+        return Ok(());
+    }
+    app::run(View::Card(Some((digits, note.to_string()))))
+}
+
+/// The card's digits: given (and then saved), from AH when logged in, or the copy saved on this machine.
+/// Also a note for the screen when the number may be out of date.
+pub fn card_number(number: Option<String>) -> Result<(Vec<u8>, &'static str), String> {
     let (number, note) = match number {
         Some(n) => {
-            let digits = barcode::parse_ean13(&n).map_err(|e| fail(&format!("That's not a card number: {e}")))?;
+            let digits = barcode::parse_ean13(&n).map_err(|e| format!("That's not a card number: {e}"))?;
             let n: String = digits.iter().map(|d| char::from(b'0' + d)).collect();
             api::save_card(&n);
             (n, "")
@@ -171,24 +187,20 @@ pub fn card(number: Option<String>, forget: bool) -> CmdResult {
                 }
                 (Err(_), Some(n)) => (n, "offline: the number saved on this machine"),
                 (Ok(None), Some(n)) => (n, ""),
-                (Err(e), None) => return Err(fail(&format!("Couldn't load your card: {e}"))),
+                (Err(e), None) => return Err(format!("Couldn't load your card: {e}")),
                 (Ok(None), None) => {
-                    return Err(fail(&format!(
+                    return Err(format!(
                         "No card number yet. Log in ({}) or give it once: {}",
                         c("ah login", BOLD),
                         c("ah card --number <13 digits>", BOLD)
-                    )));
+                    ));
                 }
             }
         }
     };
-    let digits = barcode::parse_ean13(&number).map_err(|e| fail(&format!("The saved card number is invalid: {e} Run `ah card --forget`.")))?;
-    if !interactive() {
-        println!("{number}");
-        return Ok(());
-    }
-    full_screen(|| tui::show_card(&digits, note))?;
-    Ok(())
+    let digits =
+        barcode::parse_ean13(&number).map_err(|e| format!("The saved card number is invalid: {e} Run `ah card --forget`."))?;
+    Ok((digits, note))
 }
 
 // ------------------------------------------------------------------------- search / product
@@ -227,12 +239,9 @@ pub fn search(a: SearchArgs) -> CmdResult {
         return print_page(&mut pages, &title, a.page - 1);
     }
     let filters = label[1..].join(" · "); // the query itself is in the search bar
-    let rows = tui::list_rows();
-    let start = (a.page - 1) * a.size / rows;
-    full_screen(|| {
-        let pages = Pages::search(params.clone(), a.sort, rows);
-        tui::List::new(filters, pages, tui::Mode::Products { search: Some((params, a.sort)) }).starting_at(start).run();
-    })
+    // the page in rows of the app's list (which fits fewer or more rows than --size)
+    let page = (a.page - 1) * a.size / app::list_rows_at_start();
+    app::run(View::Search(Some(SearchStart { params, sort: a.sort, filters, page })))
 }
 
 pub fn product(id: u64, open_web: bool, as_json: bool) -> CmdResult {
@@ -250,9 +259,7 @@ pub fn product(id: u64, open_web: bool, as_json: bool) -> CmdResult {
         print!("{}", ui::product_panel(&p));
         return Ok(());
     }
-    full_screen(|| tui::show_product(&p))?;
-    print!("{}", ui::product_panel(&p));
-    Ok(())
+    app::run(View::Product(id))
 }
 
 pub fn categories(query: &str, as_json: bool) -> CmdResult {
@@ -292,13 +299,29 @@ pub fn bonus(a: BonusArgs) -> CmdResult {
         print!("{}", ui::table(None, &cols, rows, None));
         return Ok(());
     }
-    let mut segs = with_spinner("Fetching offers…", api::bonus_segments)?;
-    if !a.all {
+    let filter = OfferFilter { all: a.all, category: a.category.clone(), text: a.text.join(" ") };
+    if interactive() && !a.json {
+        return app::run(View::Offers(filter));
+    }
+    let segs = filter_offers(with_spinner("Fetching offers…", api::bonus_segments)?, &filter);
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&segs).unwrap());
+        return Ok(());
+    }
+    let items: Vec<Value> = segs.iter().take(a.size as usize).cloned().collect();
+    let caption = format!("page 1/{} · {} offers", (segs.len() as u64).div_ceil(a.size).max(1), segs.len());
+    print!("{}", ui::segment_table(&items, 1, Some(&caption)));
+    Ok(())
+}
+
+/// The offers `filter` asks for: only AH's own (unless `all`), in a category, matching a text.
+pub fn filter_offers(mut segs: Vec<Value>, filter: &OfferFilter) -> Vec<Value> {
+    if !filter.all {
         segs.retain(|s| {
             matches!(s["segmentType"].as_str(), Some("AH" | "AH_ONLINE_ONLY")) && s["promotionType"] != "INCENTIVE"
         });
     }
-    if let Some(cat) = &a.category {
+    if let Some(cat) = &filter.category {
         let name = complete::cached_bonus_categories()
             .into_iter()
             .find(|c| &c.id == cat)
@@ -307,26 +330,14 @@ pub fn bonus(a: BonusArgs) -> CmdResult {
             .to_lowercase();
         segs.retain(|s| s["category"].as_str().unwrap_or("").to_lowercase() == name);
     }
-    if !a.text.is_empty() {
-        let needle = a.text.join(" ").to_lowercase();
+    let needle = filter.text.trim().to_lowercase();
+    if !needle.is_empty() {
         segs.retain(|s| {
             s["title"].as_str().unwrap_or("").to_lowercase().contains(&needle)
                 || s["category"].as_str().unwrap_or("").to_lowercase().contains(&needle)
         });
     }
-    if a.json {
-        println!("{}", serde_json::to_string_pretty(&segs).unwrap());
-        return Ok(());
-    }
-    if !interactive() {
-        let items: Vec<Value> = segs.iter().take(a.size as usize).cloned().collect();
-        let caption = format!("page 1/{} · {} offers", (segs.len() as u64).div_ceil(a.size).max(1), segs.len());
-        print!("{}", ui::segment_table(&items, 1, Some(&caption)));
-        return Ok(());
-    }
-    full_screen(|| {
-        tui::List::new("Bonus offers this week", Pages::list(segs, tui::list_rows()), tui::Mode::Offers).run();
-    })
+    segs
 }
 
 // ------------------------------------------------------------------------- cart
@@ -454,11 +465,7 @@ pub fn cart_add(items: &str, quantity: i64, bonus: bool, pick: bool, props: &[&'
     warn_anonymous();
     let mut entries = vec![];
     for chunk in items.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (qty, text) = match qty_re().captures(chunk) {
-            Some(m) if m.get(1).is_some() => (m[1].parse().unwrap_or(quantity), m[2].to_string()),
-            Some(m) => (m[4].parse().unwrap_or(quantity), m[3].to_string()),
-            None => (quantity, chunk.to_string()),
-        };
+        let (qty, text) = split_quantity(chunk, quantity);
         if let Some(p) = resolve(text.trim(), bonus, pick, props) {
             entries.push((p, qty));
         }
@@ -467,6 +474,15 @@ pub fn cart_add(items: &str, quantity: i64, bonus: bool, pick: bool, props: &[&'
         return Err(Exit(1));
     }
     add_to_cart(&entries)
+}
+
+/// "2x melk", "melk x2" or just "melk" (then `default` of it).
+pub fn split_quantity(chunk: &str, default: i64) -> (i64, String) {
+    match qty_re().captures(chunk.trim()) {
+        Some(m) if m.get(1).is_some() => (m[1].parse().unwrap_or(default), m[2].to_string()),
+        Some(m) => (m[4].parse().unwrap_or(default), m[3].to_string()),
+        None => (default, chunk.trim().to_string()),
+    }
 }
 
 fn cart_items(b: &Value) -> Vec<Value> {
@@ -511,21 +527,12 @@ pub fn cart_show(as_json: bool) -> CmdResult {
         println!("{}", serde_json::to_string_pretty(&b).unwrap());
         return Ok(());
     }
-    warn_anonymous();
     if !interactive() {
+        warn_anonymous();
         print!("{}", ui::cart_view(&b));
         return Ok(());
     }
-    let title = if api::is_logged_in() { "Your cart" } else { "Cart (anonymous: run ah login to use your own)" };
-    full_screen(|| {
-        let items = cart_items(&b);
-        tui::List::new(title, Pages::list(items, tui::cart_rows()), tui::Mode::Cart { basket: b }).run();
-        // leave the final state on the normal screen
-    })?;
-    if let Ok(b) = api::basket() {
-        print!("{}", ui::cart_view(&b));
-    }
-    Ok(())
+    app::run(View::Cart)
 }
 
 pub fn cart_remove(target: &str, quantity: Option<i64>) -> CmdResult {
@@ -598,6 +605,28 @@ mod tests {
         assert_eq!(qty("melk"), None);
         assert_eq!(qty("7up"), None);
         assert_eq!(qty("1607"), None);
+    }
+
+    #[test]
+    fn splits_quantities() {
+        assert_eq!(split_quantity("2x melk", 1), (2, "melk".into()));
+        assert_eq!(split_quantity(" kaas x3 ", 1), (3, "kaas".into()));
+        assert_eq!(split_quantity("brood", 4), (4, "brood".into()));
+    }
+
+    #[test]
+    fn filters_offers() {
+        let segs = vec![
+            json!({"title": "Kerstkaas", "category": "Kaas", "segmentType": "AH"}),
+            json!({"title": "Koffie 1+1", "category": "Koffie", "segmentType": "AH_ONLINE_ONLY"}),
+            json!({"title": "Etos deal", "category": "Drogist", "segmentType": "PARTNER"}),
+            json!({"title": "Persoonlijk", "category": "Kaas", "segmentType": "AH", "promotionType": "INCENTIVE"}),
+        ];
+        let f = |all, text: &str| filter_offers(segs.clone(), &OfferFilter { all, category: None, text: text.into() }).len();
+        assert_eq!(f(false, ""), 2, "AH's own offers only");
+        assert_eq!(f(true, ""), 4);
+        assert_eq!(f(false, "kaas"), 1, "title or category");
+        assert_eq!(f(true, "KAAS"), 2, "ignores case");
     }
 
     #[test]

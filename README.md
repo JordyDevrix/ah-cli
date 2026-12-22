@@ -1,7 +1,7 @@
 # ah-cli
 
 An unofficial Albert Heijn client for your terminal: search products, browse bonus offers and manage your cart.
-Uses the undocumented mobile API at `api.ah.nl`. Written in Rust (clap, ureq, rustyline).
+Uses the undocumented mobile API at `api.ah.nl`. Written in Rust (clap, ureq, crossterm).
 
 > **Not affiliated with Albert Heijn.** ah-cli is a solo hobby project. It is not made, maintained,
 > endorsed or sponsored by Albert Heijn, and it is not related to Albert Heijn B.V. or Ahold Delhaize in
@@ -40,15 +40,15 @@ cargo test        # unit tests plus end-to-end tests of the binary; no network o
 
 `src/api.rs` HTTP/GraphQL client · `src/ui.rs` tables, panels, colours · `src/commands.rs` search, product,
 bonus, cart, card · `src/tui.rs` full-screen views · `src/login.rs` · `src/complete.rs` shell completion ·
-`src/shell.rs` REPL · `src/splash.rs` welcome animation · `src/barcode.rs` EAN-13 · `src/main.rs` CLI definition.
-The shell banner is `ascii-banner.txt` (original art), compiled in with `include_str!`. See
+`src/app.rs` the full-screen app · `src/splash.rs` welcome animation · `src/barcode.rs` EAN-13 · `src/main.rs` CLI definition.
+The welcome banner is `ascii-banner.txt` (original art), compiled in with `include_str!`. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together.
 
 ## Usage
 
 ```sh
-ah                                  # interactive shell: Tab-completion, history, cart status bar
-ah search hagelslag                 # (alias: ah s) live search with a search bar; arrow keys, + to add (see below)
+ah                                  # the full-screen app: views on 1–6, : for commands, ? for help (see below)
+ah search hagelslag                 # (alias: ah s) opens the app at a live search; arrow keys, + to add
 ah search kaas --bonus --sort price # sort: relevance | price | price-desc | unit-price | name
 ah search pindakaas --vegan -n 20   # also --organic, --vegetarian, -c <category id>
 ah product 1607                     # product details (--open for ah.nl, --json for raw)
@@ -74,9 +74,32 @@ ah cart open                        # open ah.nl to check out
 ah help cart add                    # help for any command (or: ah cart add --help)
 ```
 
+### The app
+
+`ah` with no arguments opens a full-screen app, keyboard-driven in the style of k9s: a header with your
+account, your cart total and the bonus week, one view at a time in a frame, and the keys for that view at
+the bottom.
+
+| Key | |
+|---|---|
+| 1 – 6 | Search, Offers, Cart, Categories, Bonuskaart, Account (0: home) |
+| : | a command, with Tab completion: `:search kaas`, `:add 2x melk, kaas`, `:product 1607`, `:offers koffie`, `:cart`, `:card`, `:q` |
+| / | search |
+| ? | all keys |
+| Esc | back (q too; q at a top-level view quits) |
+| Ctrl-C | quit |
+
+Commands typed in your shell go straight to the matching view, kubectl style: `ah search "bananen brood"`,
+`ah bonus koffie`, `ah cart`, `ah card` and `ah product 1607` open the app there, and the number keys and
+`:` work from that point on. On a terminal smaller than 84 × 22 the header is left out.
+
+### Lists
+
 In a terminal, search results, offers, the cart, product pages and `--pick` open full-screen.
 
-`ah search` has a search bar at the top: just type, and the results update when you pause (from 2 letters on, at most one search a second; results are kept in memory for 5 minutes, so paging back or retyping a search is instant and doesn't ask AH again)
+`ah search` has a search bar at the top: just type, and the results update when you pause (from 2 letters on, at most one search a second). Results are cached (searches for an hour, until the next
+bonus week at most), so paging back or repeating a search is instant and doesn't ask AH again; Ctrl-R or
+`--fresh` gets fresh results. `AH_LOG_REQUESTS=<file>` logs every request ah makes
 (`ah search` without a term starts with an empty bar). Filters such as `--bonus`, `--vegan` or `--sort`
 stay on while you type.
 
@@ -85,18 +108,18 @@ stay on while you type.
 | ↑ ↓ | select a row; continues onto the next or previous page |
 | ← → / PgUp PgDn | previous / next page (Home, End: first, last) |
 | Enter | product page (offers: the offer's products; `--pick`: choose) |
-| + / − | add one of the selected product to your cart / take one out (also while typing a search) |
+| + / − | add one of the selected product to your cart / take one out (also while typing a search). Quick presses add up and go to AH as one change after a short pause |
 | a | add to cart (in the cart: add something by name) |
 | d | cart: remove the item |
 | o | open on ah.nl |
 | Tab | search: switch between the search bar and the list keys (`/` also goes back to the bar) |
-| q / Esc | back or quit |
+| Esc / q | back (q at a top-level view quits the app) |
 
 The product page (Enter, or `ah product <id>`) takes + / a, − and o too, and shows how many are in your cart.
 
 Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the commands just print one page.
 
-`ah` (the interactive shell) opens with a short animation; any key skips it, `AH_NO_SPLASH=1` turns it off.
+`ah` opens with a short animation; any key skips it, `AH_NO_SPLASH=1` turns it off.
 
 ### Bonuskaart barcode
 
@@ -106,7 +129,7 @@ as large as the window allows, so the scanner at the till can read it off your l
 When you're logged in the number comes from your account; it's also kept in `~/.config/ah-cli/card.json`
 (mode 600) so the barcode works offline. `ah card --forget` or `ah logout` removes it.
 
-Every listing command takes `--json`. Set `AH_NO_INTERACTIVE=1` to disable the interactive views, `NO_COLOR=1`
+Every command takes `--fresh` (skip the cache) and every listing command `--json`. Set `AH_NO_INTERACTIVE=1` to disable the interactive views, `NO_COLOR=1`
 to disable colours. Short aliases: `s` (search), `b` (bonus), `c` (cart), `c a` (cart add), `c ls`, `c rm`.
 
 ## Login

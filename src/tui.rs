@@ -11,8 +11,9 @@ use crossterm::{cursor, execute, terminal};
 use serde_json::Value;
 
 use crate::api::{self, SearchParams};
+use crate::app::{self, Crumb, Global, View};
 use crate::commands::{self, Pages};
-use crate::ui::{self, BLUE, BOLD, DIM, GREEN, RED, c};
+use crate::ui::{self, BLUE, BOLD, BORDER, DIM, GREEN, RED, c};
 use crate::Sort;
 
 // ------------------------------------------------------------------------- terminal
@@ -41,6 +42,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        ui::set_width(None); // back to the terminal's width for plain output
         if !ACTIVE.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -49,12 +51,12 @@ impl Drop for Screen {
     }
 }
 
-fn size() -> (usize, usize) {
+pub fn size() -> (usize, usize) {
     terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((100, 30))
 }
 
 /// Draw a frame: each line cleared to its end, nothing left over below.
-fn draw(lines: &[String]) {
+pub fn draw(lines: &[String]) {
     let (_, h) = size();
     let mut out = String::from("\x1b[H");
     for (i, l) in lines.iter().take(h).enumerate() {
@@ -70,7 +72,7 @@ fn draw(lines: &[String]) {
     let _ = so.flush();
 }
 
-fn next_key() -> KeyEvent {
+pub fn next_key() -> KeyEvent {
     next_key_within(None).unwrap_or(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE))
 }
 
@@ -92,15 +94,134 @@ fn next_key_within(timeout: Option<Duration>) -> Option<KeyEvent> {
     }
 }
 
-fn is_quit(k: &KeyEvent) -> bool {
-    matches!(k.code, KeyCode::Esc | KeyCode::Char('q'))
-        || (k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
+/// How a view was left.
+pub enum Exit {
+    /// Esc (or q below the top): back to where it was opened from.
+    Back,
+    /// Ctrl-C, `:q`, or q at a top-level view.
+    Quit,
+    /// Another view (a number key or a command).
+    Go(View),
+    /// `:refresh`.
+    Refresh,
+    /// A product chosen in the picker.
+    Picked(Value),
+}
+
+/// Esc goes back; q goes back too, except at a top-level view of the app, where it quits.
+fn leave_key(k: &KeyEvent) -> Option<Exit> {
+    match k.code {
+        KeyCode::Esc => Some(Exit::Back),
+        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Some(Exit::Quit),
+        KeyCode::Char('q') if app::active() && app::at_root() => Some(Exit::Quit),
+        KeyCode::Char('q') => Some(Exit::Back),
+        _ => None,
+    }
+}
+
+/// Leave the full-screen view for a while (to log in in the browser and the terminal), then come back.
+pub fn suspended<T>(f: impl FnOnce() -> T) -> T {
+    let mut out = std::io::stdout();
+    let _ = execute!(out, cursor::Show, terminal::LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
+    ACTIVE.store(false, Ordering::Relaxed);
+    let r = f();
+    println!("\n{}", c("Press Enter to go back to ah.", DIM));
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    ACTIVE.store(true, Ordering::Relaxed);
+    let _ = terminal::enable_raw_mode();
+    let _ = execute!(out, terminal::EnterAlternateScreen, cursor::Hide);
+    r
+}
+
+// ------------------------------------------------------------------------- layout
+
+/// One line inside the app's frame, padded (or cut) to `inner` columns; a highlighted row keeps its
+/// background up to the frame.
+fn boxed(line: &str, inner: usize) -> String {
+    let (core, hl) = cut(line, inner);
+    let pad = " ".repeat(inner.saturating_sub(ui::width(&core)));
+    let reset = if hl { "\x1b[0m" } else { "" };
+    format!("{}{core}{pad}{reset}{}", c("│", BORDER), c("│", BORDER))
+}
+
+/// A line cut to `width` columns (losing its colours only when it's too long), and whether it's a
+/// highlighted row, whose background reaches to the line's end: then the result leaves it open.
+fn cut(line: &str, width: usize) -> (String, bool) {
+    const HL_END: &str = "\x1b[K\x1b[0m";
+    let hl = line.ends_with(HL_END);
+    let core = if hl { &line[..line.len() - HL_END.len()] } else { line };
+    let core = if ui::width(core) > width { ui::truncate(&ui::strip(core), width) } else { core.to_string() };
+    (core, hl)
+}
+
+/// The width views lay out their content for: one column less than the screen (content is indented by a
+/// space), and inside the frame when the app shows one.
+fn prepare_width() {
+    let framed = app::header_height() > 0;
+    let w = size().0;
+    ui::set_width(Some(if framed { w.saturating_sub(3) } else { w.saturating_sub(1) }).filter(|w| *w > 0));
+}
+
+/// Draw a view. In the app, with room for it: the header, a frame titled `title` · `right` around
+/// `body`, then the status line, and the breadcrumbs with `keys`. Otherwise a title bar, `body`, status
+/// and keys.
+pub fn screen(title: &str, right: &str, body: Vec<String>, status: &str, keys: &[(&str, &str)]) {
+    let (w, h) = size();
+    let header = app::header_height();
+    let mut lines = vec![];
+    if header > 0 {
+        lines.extend(app::header(w));
+        let inner = w.saturating_sub(2);
+        let label = if right.is_empty() { format!(" {title} ") } else { format!(" {title} {} {right} ", c("·", DIM)) };
+        let fill = inner.saturating_sub(ui::width(&label) + 1);
+        lines.push(format!("{}{label}{}", c("╭─", BORDER), c(format!("{}╮", "─".repeat(fill)), BORDER)));
+        let rows = h.saturating_sub(header + 4);
+        for i in 0..rows {
+            lines.push(boxed(body.get(i).map(String::as_str).unwrap_or(""), inner));
+        }
+        lines.push(c(format!("╰{}╯", "─".repeat(inner)), BORDER));
+        lines.push(format!(" {}", fit(status)));
+        let crumbs = app::crumbs();
+        let room = w.saturating_sub(ui::width(&crumbs) + 4);
+        lines.push(format!(" {crumbs}   {}", ui::keys(keys, room)));
+    } else {
+        lines.push(ui::title_bar(title, right, w));
+        for l in body.iter().take(h.saturating_sub(4)) {
+            let (core, hl) = cut(l, w.saturating_sub(1));
+            lines.push(if hl { format!("{core}\x1b[K\x1b[0m") } else { core });
+        }
+        lines.push(String::new());
+        lines.push(format!(" {}", fit(status)));
+        lines.push(format!(" {}", ui::keys(keys, w.saturating_sub(2))));
+    }
+    draw(&lines);
+}
+
+/// A view with just a message (for errors); Esc goes back, the view keys work.
+pub fn message(title: &str, text: &str) -> Exit {
+    let mut msg = String::new();
+    loop {
+        prepare_width();
+        let body = vec![String::new(), format!("  {text}")];
+        screen(&c(title, BOLD), "", body.clone(), &msg, &[("Esc", "back")]);
+        let k = next_key();
+        let mut status = |s: &str| screen(&c(title, BOLD), "", body.clone(), s, &[]);
+        match app::global_key(&k, &mut status) {
+            Some(Global::Exit(Exit::Refresh)) | Some(Global::Done) => {}
+            Some(Global::Exit(e)) => return e,
+            Some(Global::Msg(m)) => msg = m,
+            None if k.code == KeyCode::Null => {}
+            None => return leave_key(&k).unwrap_or(Exit::Back),
+        }
+    }
 }
 
 /// Rows of a list that fit on screen, given how many lines the rest of the view takes.
 pub fn rows_that_fit(other_lines: usize) -> u64 {
     let (_, h) = size();
-    h.saturating_sub(other_lines).max(3) as u64
+    h.saturating_sub(other_lines + app::header_height()).max(3) as u64
 }
 
 /// Lines around the rows: title, blank, table header (2), blank, status, help.
@@ -134,6 +255,8 @@ pub enum Mode {
     Offers,
     /// The cart, editable.
     Cart { basket: Value },
+    /// Product categories; Enter lists a category's products.
+    Categories,
 }
 
 pub struct List {
@@ -150,6 +273,10 @@ pub struct List {
     due: Option<Instant>,
     /// When the last search was sent, to keep searches at least `SEARCH_GAP` apart.
     last_search: Option<Instant>,
+    /// "prices from 14:05 (cached)" when the rows aren't fresh from AH.
+    note: Option<String>,
+    /// + and - presses not sent to AH yet.
+    cart: PendingCart,
 }
 
 /// How long to wait after the last key press before searching.
@@ -161,7 +288,15 @@ const MIN_QUERY: usize = 2;
 
 enum Step {
     Stay,
-    Picked(Value),
+    Exit(Exit),
+}
+
+/// Back from a view opened inside another: stay; anything else (another view, quit) goes up.
+fn nested(e: Exit) -> Step {
+    match e {
+        Exit::Back => Step::Stay,
+        other => Step::Exit(other),
+    }
 }
 
 impl List {
@@ -171,7 +306,7 @@ impl List {
             _ => None,
         };
         let bar = query.is_some();
-        List { title: title.into(), pages, mode, page: 0, sel: 0, items: vec![], msg: String::new(), query, bar, due: None, last_search: None }
+        List { title: title.into(), pages, mode, page: 0, sel: 0, items: vec![], msg: String::new(), query, bar, due: None, last_search: None, note: None, cart: PendingCart::default() }
     }
 
     pub fn starting_at(mut self, page: u64) -> Self {
@@ -188,7 +323,8 @@ impl List {
                 ("-", "one less"),
                 ("Enter", "details"),
                 ("Tab", "more keys"),
-                ("Esc", "quit"),
+                ("Esc", "back"),
+                ("Ctrl-R", "refresh"),
             ],
             Mode::Products { search: Some(_) } => &[
                 ("↑↓", "select"),
@@ -198,13 +334,15 @@ impl List {
                 ("Enter", "details"),
                 ("o", "open"),
                 ("/", "search"),
-                ("q", "quit"),
+                ("Esc", "back"),
+                ("Ctrl-R", "refresh"),
             ],
             Mode::Products { search: None } => {
-                &[("↑↓", "select"), ("←→", "page"), ("+", "add"), ("-", "one less"), ("Enter", "details"), ("o", "open"), ("q", "back")]
+                &[("↑↓", "select"), ("←→", "page"), ("+", "add"), ("-", "one less"), ("Enter", "details"), ("o", "open"), ("Esc", "back"), ("Ctrl-R", "refresh")]
             }
             Mode::Pick => &[("↑↓", "select"), ("←→", "page"), ("Enter", "choose"), ("d", "details"), ("q", "skip")],
-            Mode::Offers => &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("a", "add first product"), ("q", "quit")],
+            Mode::Offers => &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("a", "add first product"), ("Esc", "back"), ("Ctrl-R", "refresh")],
+            Mode::Categories => &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("Esc", "back")],
             Mode::Cart { .. } => &[
                 ("↑↓", "select"),
                 ("+ -", "quantity"),
@@ -213,7 +351,7 @@ impl List {
                 ("Enter", "details"),
                 ("o", "open"),
                 ("r", "refresh"),
-                ("q", "quit"),
+                ("Esc", "back"),
             ],
         }
     }
@@ -242,7 +380,10 @@ impl List {
             return true;
         }
         self.status(&c(if self.query.is_some() { "Searching…" } else { "Loading…" }, DIM));
-        match self.pages.page(self.page) {
+        let _ = crate::cache::take_source();
+        let loaded = self.pages.page(self.page);
+        self.note = crate::cache::source_note(crate::cache::take_source());
+        match loaded {
             Ok(items) => {
                 self.items = items;
                 if self.items.is_empty() && self.page > 0 {
@@ -268,6 +409,7 @@ impl List {
     }
 
     fn render(&self) {
+        prepare_width();
         let start = (self.page * self.pages.size) as usize + 1;
         let table = if self.items.is_empty() {
             String::new()
@@ -276,9 +418,9 @@ impl List {
                 Mode::Products { .. } | Mode::Pick => ui::product_table(&self.items, start, None, None),
                 Mode::Offers => ui::segment_table(&self.items, start, None),
                 Mode::Cart { basket } => ui::cart_table(basket, &self.items, start),
+                Mode::Categories => ui::category_table(&self.items, start),
             }
         };
-        let width = size().0;
         let pos = format!("{} {}  ·  page {}/{}", self.pages.total, self.noun(), self.page + 1, self.pages.pages.max(1));
         let (title, second) = match &self.query {
             Some(q) => {
@@ -296,34 +438,52 @@ impl List {
             }
             None => (c(&self.title, BOLD), String::new()),
         };
-        let top = ui::title_bar(&title, &c(pos, DIM), width);
-        let mut lines = vec![top, second];
+        let right = match &self.note {
+            Some(n) => format!("{}  ·  {}", c(n, ui::YELLOW_DIM), c(pos, DIM)),
+            None => c(pos, DIM),
+        };
+        let mut body = vec![second];
         if self.items.is_empty() {
             let empty = match self.mode {
                 Mode::Cart { .. } => "Your cart is empty. Press a to add something.",
                 Mode::Offers => "No offers found.",
+                Mode::Categories => "No categories found.",
                 _ if self.too_short() => "Keep typing…",
                 _ if self.nothing_to_search() => "Type what you're looking for.",
                 _ if self.due.is_some() => "",
                 _ => "No products found.",
             };
-            lines.push(format!(" {}", c(empty, DIM)));
+            body.push(format!(" {}", c(empty, DIM)));
         }
         for (i, l) in table.lines().enumerate() {
             // tables: header, separator, then one line per row
             let row = i.checked_sub(2).filter(|r| *r < self.items.len());
-            lines.push(if row == Some(self.sel) { ui::highlight(l) } else { l.to_string() });
+            body.push(if row == Some(self.sel) { ui::highlight(l) } else { l.to_string() });
         }
-        lines.push(String::new());
-        lines.push(format!(" {}", fit(&self.msg)));
-        lines.push(format!(" {}", ui::keys(self.help(), width.saturating_sub(2))));
-        draw(&lines);
+        screen(&title, &right, body, &self.msg, self.help());
+    }
+
+    /// Fetch what's on screen again from AH, past the cache (Ctrl-R, F5; r in the cart).
+    fn refresh(&mut self) {
+        let was = crate::cache::set_fresh(true);
+        self.pages.forget();
+        if matches!(self.mode, Mode::Cart { .. }) {
+            self.status(&c("Loading cart…", DIM));
+            match api::basket_refresh() {
+                Ok(b) => self.cart_reload(Some(b)),
+                Err(e) => self.msg = c(format!("✗ {e}"), RED),
+            }
+        } else {
+            self.load();
+        }
+        crate::cache::set_fresh(was);
     }
 
     fn noun(&self) -> &'static str {
         match self.mode {
             Mode::Offers => "offers",
             Mode::Cart { .. } => "products",
+            Mode::Categories => "categories",
             _ => "results",
         }
     }
@@ -340,39 +500,71 @@ impl List {
         }
     }
 
-    /// Run the list until the user leaves it; for `Mode::Pick` returns the chosen product.
-    pub fn run(&mut self) -> Option<Value> {
+    /// Run the list until the user leaves it (in the picker: chooses a product). Cart changes still
+    /// waiting are sent before it returns.
+    pub fn run(&mut self) -> Exit {
+        let exit = self.run_keys();
+        self.send_cart();
+        exit
+    }
+
+    fn run_keys(&mut self) -> Exit {
         self.load();
         loop {
             self.render();
-            let wait = self.due.map(|t| t.saturating_duration_since(Instant::now()));
+            let search_wait = self.due.map(|t| t.saturating_duration_since(Instant::now()));
+            let wait = [search_wait, self.cart.wait()].into_iter().flatten().min();
             let Some(k) = next_key_within(wait) else {
-                self.search_now(); // stopped typing
+                // a pause: send the cart changes, and search when typing stopped
+                if self.cart.is_due() {
+                    self.send_cart();
+                }
+                if self.due.is_some_and(|t| t <= Instant::now()) {
+                    self.search_now();
+                }
                 continue;
             };
-            if k.code != KeyCode::Null {
+            let batched = is_cart_key(&k) && !(matches!(self.mode, Mode::Cart { .. }) && k.code == KeyCode::Char('a'));
+            if k.code != KeyCode::Null && !(batched && self.cart.any()) {
                 self.msg.clear();
+            }
+            if self.cart.any() && !batched && !is_move_key(&k) {
+                self.send_cart(); // before anything that may look at the cart or leave
             }
             if self.query.is_some() && self.search_key(&k) {
                 continue;
             }
-            match self.navigate(&k) {
-                Some(true) => continue,
-                Some(false) => {}
-                None => return None,
+            let global = {
+                let mut status = |s: &str| self.status(s);
+                app::global_key(&k, &mut status)
+            };
+            match global {
+                Some(Global::Exit(Exit::Refresh)) => {
+                    self.refresh();
+                    continue;
+                }
+                Some(Global::Exit(e)) => return e,
+                Some(Global::Msg(m)) => {
+                    self.msg = m;
+                    continue;
+                }
+                Some(Global::Done) => continue,
+                None => {}
             }
-            match self.action(&k) {
-                Step::Stay => {}
-                Step::Picked(v) => return Some(v),
+            if let Some(e) = leave_key(&k) {
+                return e;
+            }
+            if self.navigate(&k) {
+                continue;
+            }
+            if let Step::Exit(e) = self.action(&k) {
+                return e;
             }
         }
     }
 
-    /// Movement keys. Some(true) when handled, Some(false) when not a movement key, None to quit.
-    fn navigate(&mut self, k: &KeyEvent) -> Option<bool> {
-        if is_quit(k) {
-            return None;
-        }
+    /// Movement keys; true when handled.
+    fn navigate(&mut self, k: &KeyEvent) -> bool {
         let last_page = self.pages.pages.saturating_sub(1);
         match k.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -399,12 +591,14 @@ impl List {
                     self.go_page(self.page + 1, self.sel);
                 }
             }
+            KeyCode::F(5) => self.refresh(),
+            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => self.refresh(),
             KeyCode::Home | KeyCode::Char('g') => self.go_page(0, 0),
             KeyCode::End | KeyCode::Char('G') => self.go_page(last_page, usize::MAX),
             KeyCode::Null => {} // resize: just redraw
-            _ => return Some(false),
+            _ => return false,
         }
-        Some(true)
+        true
     }
 
     fn action(&mut self, k: &KeyEvent) -> Step {
@@ -416,19 +610,17 @@ impl List {
             return Step::Stay;
         };
         match (&self.mode, k.code) {
-            (Mode::Pick, KeyCode::Enter) => return Step::Picked(item),
-            (Mode::Pick, KeyCode::Char('d')) => show_product(&item),
-            (Mode::Products { .. }, KeyCode::Enter) => show_product(&item),
-            (Mode::Products { .. }, KeyCode::Char('a' | '+' | '=')) => self.add(&item),
-            (Mode::Products { .. }, KeyCode::Char('-' | '_')) => {
-                self.status(&c("Updating…", DIM));
-                self.msg = cart_change(&item, -1);
-            }
+            (Mode::Pick, KeyCode::Enter) => return Step::Exit(Exit::Picked(item)),
+            (Mode::Pick, KeyCode::Char('d')) => return nested(show_product(&item)),
+            (Mode::Products { .. }, KeyCode::Enter) => return nested(show_product(&item)),
+            (Mode::Products { .. }, KeyCode::Char('a' | '+' | '=')) => self.msg = self.cart.change(api::id(&item), api::title(&item), 1),
+            (Mode::Products { .. }, KeyCode::Char('-' | '_')) => self.msg = self.cart.change(api::id(&item), api::title(&item), -1),
             (Mode::Products { .. } | Mode::Cart { .. }, KeyCode::Char('o')) => {
                 let id = item["id"].as_u64();
                 let _ = open::that_detached(api::web_url(id.unwrap_or(0)));
             }
-            (Mode::Offers, KeyCode::Enter) => self.open_offer(&item),
+            (Mode::Offers, KeyCode::Enter) => return self.open_offer(&item),
+            (Mode::Categories, KeyCode::Enter) => return self.open_category(&item),
             (Mode::Offers, KeyCode::Char('a')) => {
                 let ids: Vec<u64> = item["productIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                 self.status(&c("Loading products…", DIM));
@@ -440,15 +632,19 @@ impl List {
                     Err(e) => self.msg = c(format!("✗ {e}"), RED),
                 }
             }
-            (Mode::Cart { .. }, KeyCode::Enter) => show_product(&item["product"]),
-            (Mode::Cart { .. }, KeyCode::Char('+' | '=')) => self.cart_change(&item, 1),
-            (Mode::Cart { .. }, KeyCode::Char('-' | '_')) => self.cart_change(&item, -1),
+            (Mode::Cart { .. }, KeyCode::Enter) => {
+                let step = nested(show_product(&item["product"]));
+                self.cart_reload(None); // the product page may have changed the quantity
+                return step;
+            }
+            (Mode::Cart { .. }, KeyCode::Char('+' | '=')) => self.cart_bump(&item, 1),
+            (Mode::Cart { .. }, KeyCode::Char('-' | '_')) => self.cart_bump(&item, -1),
             (Mode::Cart { .. }, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace) => {
                 let q = item["quantity"].as_i64().unwrap_or(0);
                 self.cart_change(&item, -q);
             }
             (Mode::Cart { .. }, KeyCode::Char('a')) => self.cart_add_prompt(),
-            (Mode::Cart { .. }, KeyCode::Char('r')) => self.cart_reload(None),
+            (Mode::Cart { .. }, KeyCode::Char('r')) => self.refresh(),
             _ => {}
         }
         Step::Stay
@@ -517,10 +713,6 @@ impl List {
 
     fn add(&mut self, p: &Value) {
         self.status(&c("Adding…", DIM));
-        if matches!(self.mode, Mode::Products { .. }) {
-            self.msg = cart_change(p, 1);
-            return;
-        }
         self.msg = match commands::add_lines(&[(p.clone(), 1)]) {
             Ok((_, mut lines)) => {
                 if matches!(self.mode, Mode::Cart { .. }) {
@@ -532,19 +724,58 @@ impl List {
         };
     }
 
-    fn open_offer(&mut self, seg: &Value) {
+    fn open_offer(&mut self, seg: &Value) -> Step {
         let ids: Vec<u64> = seg["productIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
         self.status(&c("Loading products…", DIM));
         match api::products(&ids) {
             Ok(prods) => {
                 let title = seg["title"].as_str().unwrap_or("Offer").to_string();
-                List::new(title, Pages::list(prods, list_rows()), Mode::Products { search: None }).run();
+                let _crumb = Crumb::push(title.clone());
+                return nested(List::new(title, Pages::list(prods, list_rows()), Mode::Products { search: None }).run());
             }
             Err(e) => self.msg = c(format!("✗ {e}"), RED),
         }
+        Step::Stay
+    }
+
+    /// A category's products, in a search view filtered on it.
+    fn open_category(&mut self, cat: &Value) -> Step {
+        let Some(id) = cat["id"].as_str().and_then(|i| i.parse::<u64>().ok()) else { return Step::Stay };
+        let name = cat["name"].as_str().unwrap_or("Category").to_string();
+        let _crumb = Crumb::push(name.clone());
+        let params = SearchParams { category: Some(id), ..Default::default() };
+        let pages = Pages::search(params.clone(), Sort::Relevance, list_rows());
+        let mut list = List::new(name, pages, Mode::Products { search: Some((params, Sort::Relevance)) });
+        list.bar = false;
+        nested(list.run())
     }
 
     // --------------------------------------------------------------------- cart
+
+    /// + or - on a cart row: the row shows the new quantity at once, AH gets it after a pause.
+    fn cart_bump(&mut self, item: &Value, delta: i64) {
+        let id = item["id"].as_u64().unwrap_or(0);
+        let title = item["product"]["title"].as_str().unwrap_or("item").to_string();
+        self.msg = self.cart.change(id, &title, delta);
+        if let (Some(q), Some(row)) = (self.cart.wanted(id), self.items.get_mut(self.sel)) {
+            row["quantity"] = q.into();
+        }
+    }
+
+    /// Send the waiting + and - presses, and show the result.
+    fn send_cart(&mut self) {
+        if !self.cart.any() {
+            return;
+        }
+        self.status(&c("Saving cart…", DIM));
+        let Some((msg, basket)) = self.cart.flush() else { return };
+        if let (Mode::Cart { .. }, Some(b)) = (&self.mode, basket) {
+            self.cart_reload(Some(b));
+        } else if matches!(self.mode, Mode::Cart { .. }) {
+            self.cart_reload(None); // undo the quantities shown but not saved
+        }
+        self.msg = msg;
+    }
 
     fn cart_change(&mut self, item: &Value, delta: i64) {
         let id = item["id"].as_u64().unwrap_or(0);
@@ -626,90 +857,124 @@ impl List {
     }
 }
 
-/// Full product details. + / a adds one to the cart, - takes one out, o opens ah.nl, other keys go back.
+/// Full product details. + / a adds one to the cart, - takes one out, o opens ah.nl, Esc goes back.
 /// `p` may be a search result (fewer fields): then the full product is fetched first.
-pub fn show_product(p: &Value) {
+pub fn show_product(p: &Value) -> Exit {
     let id = api::id(p);
+    let _crumb = Crumb::push(ui::truncate(api::title(p), 30));
+    let _ = crate::cache::take_source();
     let full = if p.get("summary").is_some() || p.get("taxonomies").is_some() {
-        p.clone() // already the full product (`ah product <id>` fetched it)
+        p.clone() // already the full product
     } else {
-        draw(&[ui::title_bar(&c("Product", BOLD), "", size().0), String::new(), format!(" {}", c("Loading…", DIM))]);
+        prepare_width();
+        screen(&c("Product", BOLD), "", vec![String::new(), format!(" {}", c("Loading…", DIM))], "", &[]);
         api::product(id).unwrap_or_else(|| p.clone())
     };
-    let panel: Vec<String> = ui::product_panel(&full).lines().map(|l| format!(" {l}")).collect();
     let orderable = api::orderable(&full);
     let mut msg = in_cart_note(id);
     let title = c(api::title(&full), BOLD);
-    loop {
-        let width = size().0;
-        let mut lines = vec![ui::title_bar(&title, &c(format!("id {id}"), DIM), width), String::new()];
-        lines.extend(panel.iter().cloned());
-        lines.push(String::new());
-        lines.push(format!(" {}", fit(&msg)));
-        let keys: &[(&str, &str)] =
-            if orderable { &[("+", "add to cart"), ("-", "one less"), ("o", "open on ah.nl"), ("any key", "back")] } else { &[("o", "open on ah.nl"), ("any key", "back")] };
-        lines.push(format!(" {}", ui::keys(keys, width.saturating_sub(2))));
-        draw(&lines);
-        let k = next_key();
+    let right = match crate::cache::source_note(crate::cache::take_source()) {
+        Some(n) => format!("{}  ·  {}", c(n.replace(" · Ctrl-R refreshes", ""), ui::YELLOW_DIM), c(format!("id {id}"), DIM)),
+        None => c(format!("id {id}"), DIM),
+    };
+    let keys: &[(&str, &str)] = if orderable {
+        &[("+", "add to cart"), ("-", "one less"), ("o", "open on ah.nl"), ("Esc", "back")]
+    } else {
+        &[("o", "open on ah.nl"), ("Esc", "back")]
+    };
+    let mut cart = PendingCart::default();
+    let exit = loop {
+        prepare_width();
+        let mut body = vec![String::new()];
+        body.extend(ui::product_panel(&full).lines().map(|l| format!(" {l}")));
+        screen(&title, &right, body.clone(), &msg, keys);
+        let Some(k) = next_key_within(cart.wait()) else {
+            // a pause after + or -: send it
+            screen(&title, &right, body.clone(), &c("Saving cart…", DIM), keys);
+            if let Some((m, _)) = cart.flush() {
+                msg = m;
+            }
+            continue;
+        };
+        if cart.any() && !is_cart_key(&k) && k.code != KeyCode::Null {
+            screen(&title, &right, body.clone(), &c("Saving cart…", DIM), keys);
+            if let Some((m, _)) = cart.flush() {
+                msg = m;
+            }
+        }
+        let mut status = |s: &str| screen(&title, &right, body.clone(), s, keys);
+        match app::global_key(&k, &mut status) {
+            Some(Global::Exit(Exit::Refresh)) | Some(Global::Done) => continue,
+            Some(Global::Exit(e)) => break e,
+            Some(Global::Msg(m)) => {
+                msg = m;
+                continue;
+            }
+            None => {}
+        }
         match k.code {
             KeyCode::Null => {}
-            KeyCode::Char('+' | 'a' | '=') if orderable => {
-                draw_status(&lines, &c("Adding…", DIM));
-                msg = cart_change(&full, 1);
-            }
-            KeyCode::Char('-' | '_') if orderable => {
-                draw_status(&lines, &c("Updating…", DIM));
-                msg = cart_change(&full, -1);
-            }
+            KeyCode::Char('+' | 'a' | '=') if orderable => msg = cart.change(id, api::title(&full), 1),
+            KeyCode::Char('-' | '_') if orderable => msg = cart.change(id, api::title(&full), -1),
             KeyCode::Char('o') => {
                 let _ = open::that_detached(api::web_url(id));
             }
-            _ => return,
+            _ => {
+                if let Some(e) = leave_key(&k) {
+                    break e;
+                }
+            }
         }
-    }
+    };
+    cart.flush(); // anything still waiting (normally sent already when the key that leaves was pressed)
+    exit
 }
 
-/// The Bonuskaart barcode, as large as the screen allows, until a key is pressed.
-pub fn show_card(digits: &[u8], note: &str) {
+/// The Bonuskaart barcode, as large as the screen allows, until Esc (or another view).
+pub fn show_card(digits: &[u8], note: &str) -> Exit {
+    let mut msg = String::new();
     loop {
+        prepare_width();
         let (w, h) = size();
-        let mut lines = vec![ui::title_bar(&c("Bonuskaart", BOLD), &c(note, DIM), w)];
-        // room for the title, margins, the code's own white rows and the hints
-        let bar_rows = h.saturating_sub(9).clamp(3, 12);
-        match crate::barcode::render(digits, w.saturating_sub(4), bar_rows, ui::color_enabled()) {
+        let header = app::header_height();
+        let inner = if header > 0 { w.saturating_sub(2) } else { w };
+        // rows between the title and the status line
+        let avail_h = if header > 0 { h.saturating_sub(header + 4) } else { h.saturating_sub(4) };
+        let mut body = vec![];
+        let bar_rows = avail_h.saturating_sub(6).clamp(3, 12);
+        match crate::barcode::render(digits, inner.saturating_sub(2), bar_rows, ui::color_enabled()) {
             Some(code) => {
-                let pad = " ".repeat(w.saturating_sub(code.first().map(|r| ui::width(r)).unwrap_or(0)) / 2);
-                let above = h.saturating_sub(code.len() + 5) / 2;
-                lines.extend(std::iter::repeat_n(String::new(), above.max(1)));
-                lines.extend(code.iter().map(|r| format!("{pad}{r}")));
-                lines.push(String::new());
-                let tip = "Hold the screen to the scanner · turn the brightness up if it won't read";
-                let tip = c(tip, DIM);
-                lines.push(format!("{}{tip}", " ".repeat(w.saturating_sub(ui::width(&tip)) / 2)));
+                let pad = " ".repeat(inner.saturating_sub(code.first().map(|r| ui::width(r)).unwrap_or(0)) / 2);
+                let above = avail_h.saturating_sub(code.len() + 2) / 2;
+                body.extend(std::iter::repeat_n(String::new(), above));
+                body.extend(code.iter().map(|r| format!("{pad}{r}")));
+                body.push(String::new());
+                let tip = c("Hold the screen to the scanner · turn the brightness up if it won't read", DIM);
+                body.push(format!("{}{tip}", " ".repeat(inner.saturating_sub(ui::width(&tip)) / 2)));
             }
             None => {
-                lines.push(String::new());
-                lines.push(format!(" {}", c("Make the terminal at least 65 columns wide to show the barcode.", RED)));
+                body.push(String::new());
+                body.push(format!(" {}", c("Make the terminal at least 65 columns wide to show the barcode.", RED)));
             }
         }
-        while lines.len() + 1 < h {
-            lines.push(String::new());
+        if header == 0 {
+            while body.len() + 4 < h {
+                body.push(String::new());
+            }
         }
-        lines.push(format!(" {}", ui::keys(&[("any key", "back")], w.saturating_sub(2))));
-        draw(&lines);
-        if next_key().code != KeyCode::Null {
-            return; // Null: resized, draw again
+        let title = c("Bonuskaart", BOLD);
+        let right = c(note, DIM);
+        screen(&title, &right, body.clone(), &msg, &[("Esc", "back")]);
+        let k = next_key();
+        let mut status = |s: &str| screen(&title, &right, body.clone(), s, &[]);
+        match app::global_key(&k, &mut status) {
+            Some(Global::Exit(Exit::Refresh)) | Some(Global::Done) => {}
+            Some(Global::Exit(e)) => return e,
+            Some(Global::Msg(m)) => msg = m,
+            None if k.code == KeyCode::Null => {} // resized: draw again
+            None => return leave_key(&k).unwrap_or(Exit::Back),
         }
     }
-}
-
-fn draw_status(lines: &[String], text: &str) {
-    let mut l = lines.to_vec();
-    let n = l.len();
-    if n >= 2 {
-        l[n - 2] = format!(" {text}");
-    }
-    draw(&l);
 }
 
 /// A status message cut to the screen width.
@@ -720,7 +985,7 @@ fn fit(msg: &str) -> String {
 
 /// "3 in your cart" for a product, or nothing.
 fn in_cart_note(id: u64) -> String {
-    let n = api::basket().ok().and_then(|b| {
+    let n = api::basket_for_display().ok().and_then(|b| {
         b["items"].as_array()?.iter().find(|i| i["id"].as_u64() == Some(id)).and_then(|i| i["quantity"].as_i64())
     });
     match n {
@@ -729,63 +994,176 @@ fn in_cart_note(id: u64) -> String {
     }
 }
 
-/// Add (`delta` > 0) or take out (`delta` < 0) some of a product; returns the message to show.
-pub fn cart_change(p: &Value, delta: i64) -> String {
-    let id = api::id(p);
-    let title = api::title(p).to_string();
-    if delta > 0 {
-        return match api::basket_add(&[(id, delta)]) {
-            Ok(b) => {
-                let n = b["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|i| i["id"].as_u64() == Some(id))
-                    .and_then(|i| i["quantity"].as_i64());
-                match n {
-                    Some(n) => {
-                        let total = ui::euro(b["summary"]["price"]["totalPrice"]["amount"].as_f64());
-                        format!("{} {n}× in cart: {title}  {}", c("✓", GREEN), c(format!("(cart: {total})"), DIM))
-                    }
-                    None => c(format!("✗ {title} was not added (not available?)"), RED),
-                }
-            }
-            Err(e) => c(format!("✗ {e}"), RED),
+// ------------------------------------------------------------------------- batched cart changes
+
+/// How long after the last + or - the changes go to AH.
+const CART_DELAY: Duration = Duration::from_millis(600);
+
+/// Cart changes from + and - that haven't been sent yet. Quick presses add up here, and once the keys stop
+/// one request sets the final quantities (`basketItemsUpdate`; `basketItemsAdd` for products not in the cart
+/// yet). Exact quantities, not "one more", so sending twice can't double anything.
+#[derive(Default)]
+pub struct PendingCart {
+    /// Product id, quantity wanted, title.
+    want: Vec<(u64, i64, String)>,
+    due: Option<Instant>,
+}
+
+impl PendingCart {
+    /// Something waits to be sent.
+    pub fn any(&self) -> bool {
+        !self.want.is_empty()
+    }
+
+    /// How long until the changes should be sent.
+    pub fn wait(&self) -> Option<Duration> {
+        self.due.map(|t| t.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn is_due(&self) -> bool {
+        self.due.is_some_and(|t| t <= Instant::now())
+    }
+
+    /// The quantity this product will have, if it has a change waiting.
+    pub fn wanted(&self, id: u64) -> Option<i64> {
+        self.want.iter().find(|w| w.0 == id).map(|w| w.1)
+    }
+
+    /// One more (`delta` 1) or one less (-1) of a product; returns the message to show. Asks AH only for
+    /// the current quantity, and only when the cart wasn't seen in the last few seconds.
+    pub fn change(&mut self, id: u64, title: &str, delta: i64) -> String {
+        let base = match self.wanted(id) {
+            Some(q) => q,
+            None => match api::basket() {
+                Ok(b) => quantity_in(&b, id),
+                Err(e) => return c(format!("✗ {e}"), RED),
+            },
         };
-    }
-    let current = match api::basket() {
-        Ok(b) => b["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["id"].as_u64() == Some(id))
-            .and_then(|i| i["quantity"].as_i64())
-            .unwrap_or(0),
-        Err(e) => return c(format!("✗ {e}"), RED),
-    };
-    if current == 0 {
-        return c(format!("{title} isn't in your cart."), DIM);
-    }
-    let q = (current + delta).max(0);
-    match api::basket_set(&[(id, q)]) {
-        Ok(b) => {
-            let total = ui::euro(b["summary"]["price"]["totalPrice"]["amount"].as_f64());
-            let what = if q == 0 { format!("Removed from cart: {title}") } else { format!("{q}× in cart: {title}") };
-            format!("{} {what}  {}", c("✓", GREEN), c(format!("(cart: {total})"), DIM))
+        if base == 0 && delta < 0 {
+            return c(format!("{title} isn't in your cart."), DIM);
         }
-        Err(e) => c(format!("✗ {e}"), RED),
+        let q = (base + delta).max(0);
+        match self.want.iter_mut().find(|w| w.0 == id) {
+            Some(w) => w.1 = q,
+            None => self.want.push((id, q, title.to_string())),
+        }
+        self.due = Some(Instant::now() + CART_DELAY);
+        let what = if q == 0 { format!("Removing {title}") } else { format!("{q}× {title}") };
+        format!("{} {what}  {}", c("…", DIM), c("saving", DIM))
     }
+
+    /// Send what's waiting. None when nothing was; otherwise the message to show and the new cart.
+    pub fn flush(&mut self) -> Option<(String, Option<Value>)> {
+        self.due = None;
+        if self.want.is_empty() {
+            return None;
+        }
+        let want = std::mem::take(&mut self.want);
+        let cart = match api::basket() {
+            Ok(b) => b,
+            Err(e) => return Some((c(format!("✗ Cart not updated: {e}"), RED), None)),
+        };
+        let (sets, adds): (Vec<_>, Vec<_>) = want.iter().partition(|w| quantity_in(&cart, w.0) > 0);
+        let sets: Vec<(u64, i64)> = sets.iter().map(|w| (w.0, w.1)).collect();
+        let adds: Vec<(u64, i64)> = adds.iter().filter(|w| w.1 > 0).map(|w| (w.0, w.1)).collect();
+        let mut b = cart;
+        for (items, add) in [(sets, false), (adds, true)] {
+            if items.is_empty() {
+                continue;
+            }
+            let sent = if add { api::basket_add(&items) } else { api::basket_set(&items) };
+            match sent {
+                Ok(nb) => b = nb,
+                Err(e) => return Some((c(format!("✗ Cart not updated: {e}"), RED), None)),
+            }
+        }
+        let total = ui::euro(b["summary"]["price"]["totalPrice"]["amount"].as_f64());
+        let mut done = vec![];
+        for (id, q, title) in &want {
+            let got = quantity_in(&b, *id);
+            if got != *q {
+                let msg = format!("✗ {title}: {got} in your cart, not {q} (not available?)");
+                return Some((c(msg, RED), Some(b)));
+            }
+            done.push(if *q == 0 { format!("Removed {title}") } else { format!("{q}× in cart: {title}") });
+        }
+        let msg = format!("{} {}  {}", c("✓", GREEN), done.join(", "), c(format!("(cart: {total})"), DIM));
+        Some((msg, Some(b)))
+    }
+}
+
+/// How many of a product a cart holds.
+fn quantity_in(basket: &Value, id: u64) -> i64 {
+    basket["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["id"].as_u64() == Some(id))
+        .and_then(|i| i["quantity"].as_i64())
+        .unwrap_or(0)
+}
+
+/// The keys that change the cart, which don't send pending changes first.
+fn is_cart_key(k: &KeyEvent) -> bool {
+    matches!(k.code, KeyCode::Char('+' | '=' | '-' | '_' | 'a'))
+}
+
+/// Keys that only move the selection or redraw: pending changes keep waiting for them.
+fn is_move_key(k: &KeyEvent) -> bool {
+    matches!(
+        k.code,
+        KeyCode::Up | KeyCode::Down | KeyCode::Null | KeyCode::Char('j' | 'k') | KeyCode::Left | KeyCode::Right | KeyCode::PageUp | KeyCode::PageDown
+    )
 }
 
 /// Let the user choose a product from a list (for `cart add --pick`).
 pub fn pick(title: &str, cands: Vec<Value>) -> Option<Value> {
     let Ok(_screen) = Screen::enter() else { return cands.into_iter().next() };
-    List::new(title, Pages::list(cands, list_rows()), Mode::Pick).run()
+    match List::new(title, Pages::list(cands, list_rows()), Mode::Pick).run() {
+        Exit::Picked(p) => Some(p),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_quantities_from_a_cart() {
+        let b = serde_json::json!({"items": [{"id": 1608, "quantity": 3}, {"id": 420727, "quantity": 1}]});
+        assert_eq!(quantity_in(&b, 1608), 3);
+        assert_eq!(quantity_in(&b, 420727), 1);
+        assert_eq!(quantity_in(&b, 1), 0, "not in the cart");
+        assert_eq!(quantity_in(&serde_json::json!({}), 1608), 0, "empty cart");
+    }
+
+    #[test]
+    fn nothing_waiting_sends_nothing() {
+        let mut p = PendingCart::default();
+        assert!(!p.any() && p.wait().is_none() && !p.is_due());
+        assert!(p.flush().is_none(), "no request without changes");
+    }
+
+    #[test]
+    fn cart_keys_batch_and_moves_wait() {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        assert!(is_cart_key(&key(KeyCode::Char('+'))) && is_cart_key(&key(KeyCode::Char('-'))));
+        assert!(!is_cart_key(&key(KeyCode::Enter)));
+        assert!(is_move_key(&key(KeyCode::Down)), "selecting another product keeps the batch open");
+        assert!(!is_move_key(&key(KeyCode::Esc)), "leaving sends it");
+    }
+
+    #[test]
+    fn framed_lines_fit_the_frame() {
+        let long = "x".repeat(50);
+        assert_eq!(ui::width(&boxed(&long, 20)), 22, "cut to the inside, plus two borders");
+        assert_eq!(ui::width(&boxed("short", 20)), 22, "padded to the frame");
+        let (_, hl) = cut(&ui::highlight(" row"), 20);
+        assert_eq!(hl, ui::color_enabled(), "a highlighted row is recognised");
+        let (core, _) = cut(&c("é".repeat(30), BOLD), 10);
+        assert_eq!(ui::width(&core), 10);
+    }
 
     #[test]
     fn slow_typing_searches_at_most_once_a_second() {
