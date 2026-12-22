@@ -46,7 +46,7 @@ impl Drop for Screen {
         if !ACTIVE.swap(false, Ordering::Relaxed) {
             return;
         }
-        let _ = execute!(std::io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = execute!(std::io::stdout(), event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -109,7 +109,7 @@ pub enum Exit {
 }
 
 /// Esc goes back; q goes back too, except at a top-level view of the app, where it quits.
-fn leave_key(k: &KeyEvent) -> Option<Exit> {
+pub fn leave_key(k: &KeyEvent) -> Option<Exit> {
     match k.code {
         KeyCode::Esc => Some(Exit::Back),
         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Some(Exit::Quit),
@@ -162,6 +162,13 @@ fn prepare_width() {
     let framed = app::header_height() > 0;
     let w = size().0;
     ui::set_width(Some(if framed { w.saturating_sub(3) } else { w.saturating_sub(1) }).filter(|w| *w > 0));
+}
+
+/// Where `screen` puts the body: (first column, first row, columns, rows).
+pub fn body_area() -> (usize, usize, usize, usize) {
+    let (w, h) = size();
+    let header = app::header_height();
+    if header > 0 { (1, header + 1, w.saturating_sub(2), h.saturating_sub(header + 4)) } else { (0, 1, w.saturating_sub(1), h.saturating_sub(4)) }
 }
 
 /// Draw a view. In the app, with room for it: the header, a frame titled `title` · `right` around
@@ -251,8 +258,14 @@ pub enum Mode {
     Products { search: Option<(SearchParams, Sort)> },
     /// Choose one product; Enter returns it.
     Pick,
-    /// This week's offers; Enter shows an offer's products.
-    Offers,
+    /// This week's offers (or only your own); Enter shows an offer's products, m switches all / your own.
+    Offers { mine: bool },
+    /// Allerhande recipes; Enter shows one.
+    Recipes,
+    /// A recipe's ingredients; Enter searches products for one, + adds the best match, p shows the steps.
+    Ingredients { recipe: Value },
+    /// Stores near a postal code; Enter shows one, c changes the postal code.
+    Stores,
     /// The cart, editable.
     Cart { basket: Value },
     /// Product categories; Enter lists a category's products.
@@ -341,7 +354,15 @@ impl List {
                 &[("↑↓", "select"), ("←→", "page"), ("+", "add"), ("-", "one less"), ("Enter", "details"), ("o", "open"), ("Esc", "back"), ("Ctrl-R", "refresh")]
             }
             Mode::Pick => &[("↑↓", "select"), ("←→", "page"), ("Enter", "choose"), ("d", "details"), ("q", "skip")],
-            Mode::Offers => &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("a", "add first product"), ("Esc", "back"), ("Ctrl-R", "refresh")],
+            Mode::Offers { mine: false } => {
+                &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("a", "add first product"), ("m", "your own"), ("Esc", "back"), ("Ctrl-R", "refresh")]
+            }
+            Mode::Offers { mine: true } => &[("↑↓", "select"), ("Enter", "products"), ("a", "add first product"), ("m", "all offers"), ("Esc", "back")],
+            Mode::Recipes => &[("↑↓", "select"), ("←→", "page"), ("Enter", "ingredients"), ("s", "search again"), ("Esc", "back")],
+            Mode::Ingredients { .. } => {
+                &[("↑↓", "select"), ("+", "add best match"), ("Enter", "find products"), ("p", "preparation"), ("Esc", "back")]
+            }
+            Mode::Stores => &[("↑↓", "select"), ("Enter", "details"), ("m", "map"), ("c", "change postal code"), ("Esc", "back")],
             Mode::Categories => &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("Esc", "back")],
             Mode::Cart { .. } => &[
                 ("↑↓", "select"),
@@ -416,7 +437,10 @@ impl List {
         } else {
             match &self.mode {
                 Mode::Products { .. } | Mode::Pick => ui::product_table(&self.items, start, None, None),
-                Mode::Offers => ui::segment_table(&self.items, start, None),
+                Mode::Offers { .. } => ui::segment_table(&self.items, start, None),
+                Mode::Recipes => ui::recipe_table(&self.items, start, None),
+                Mode::Ingredients { .. } => ui::ingredient_table(&self.items, start),
+                Mode::Stores => ui::store_table(&self.items, start, None),
                 Mode::Cart { basket } => ui::cart_table(basket, &self.items, start),
                 Mode::Categories => ui::category_table(&self.items, start),
             }
@@ -446,7 +470,11 @@ impl List {
         if self.items.is_empty() {
             let empty = match self.mode {
                 Mode::Cart { .. } => "Your cart is empty. Press a to add something.",
-                Mode::Offers => "No offers found.",
+                Mode::Offers { mine: true } => "No offers of your own this week.",
+                Mode::Offers { .. } => "No offers found.",
+                Mode::Recipes => "No recipes found. Press s to search again.",
+                Mode::Ingredients { .. } => "This recipe lists no ingredients.",
+                Mode::Stores => "No stores found. Press c for another postal code.",
                 Mode::Categories => "No categories found.",
                 _ if self.too_short() => "Keep typing…",
                 _ if self.nothing_to_search() => "Type what you're looking for.",
@@ -481,7 +509,10 @@ impl List {
 
     fn noun(&self) -> &'static str {
         match self.mode {
-            Mode::Offers => "offers",
+            Mode::Offers { .. } => "offers",
+            Mode::Recipes => "recipes",
+            Mode::Ingredients { .. } => "ingredients",
+            Mode::Stores => "stores",
             Mode::Cart { .. } => "products",
             Mode::Categories => "categories",
             _ => "results",
@@ -602,6 +633,23 @@ impl List {
     }
 
     fn action(&mut self, k: &KeyEvent) -> Step {
+        // keys that work on an empty list too
+        match (&self.mode, k.code) {
+            (Mode::Offers { mine }, KeyCode::Char('m')) => {
+                return Step::Exit(Exit::Go(View::Offers(app::OfferFilter { mine: !mine, ..Default::default() })));
+            }
+            (Mode::Recipes, KeyCode::Char('s' | '/')) => return Step::Exit(Exit::Go(View::Recipes(String::new()))),
+            (Mode::Stores, KeyCode::Char('m')) => {
+                let id = self.selected().and_then(|s| s["id"].as_u64());
+                let _crumb = Crumb::push("map");
+                return nested(crate::map::run(id, ""));
+            }
+            (Mode::Stores, KeyCode::Char('c')) => {
+                self.change_postal_code();
+                return Step::Stay;
+            }
+            _ => {}
+        }
         let Some(item) = self.selected().cloned() else {
             // empty list: only adding to the cart makes sense
             if let (Mode::Cart { .. }, KeyCode::Char('a')) = (&self.mode, k.code) {
@@ -619,9 +667,35 @@ impl List {
                 let id = item["id"].as_u64();
                 let _ = open::that_detached(api::web_url(id.unwrap_or(0)));
             }
-            (Mode::Offers, KeyCode::Enter) => return self.open_offer(&item),
+            (Mode::Offers { .. }, KeyCode::Enter) => return self.open_offer(&item),
+            (Mode::Recipes, KeyCode::Enter) => {
+                let id = item["id"].as_u64().unwrap_or(0);
+                self.status(&c("Loading recipe…", DIM));
+                match api::recipe(id) {
+                    Ok(r) => return nested(show_recipe(&r)),
+                    Err(e) => self.msg = c(format!("✗ {e}"), RED),
+                }
+            }
+            (Mode::Ingredients { .. }, KeyCode::Enter) => return self.ingredient_search(&item),
+            (Mode::Ingredients { .. }, KeyCode::Char('+' | '=' | 'a')) => self.ingredient_add(&item),
+            (Mode::Ingredients { recipe }, KeyCode::Char('p')) => {
+                let steps: Vec<String> = recipe["preparation"]["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .enumerate()
+                    .map(|(i, s)| format!("{}. {}", i + 1, ui::unescape(s)))
+                    .collect();
+                let title = recipe["title"].as_str().unwrap_or("Recipe").to_string();
+                return nested(show_text("Preparation", &title, &steps));
+            }
+            (Mode::Stores, KeyCode::Enter) => {
+                let lines: Vec<String> = ui::store_panel(&item).lines().map(str::to_string).collect();
+                return nested(show_text(item["name"].as_str().unwrap_or("Store"), "", &lines));
+            }
             (Mode::Categories, KeyCode::Enter) => return self.open_category(&item),
-            (Mode::Offers, KeyCode::Char('a')) => {
+            (Mode::Offers { .. }, KeyCode::Char('a')) => {
                 let ids: Vec<u64> = item["productIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                 self.status(&c("Loading products…", DIM));
                 match api::products(&ids) {
@@ -831,6 +905,57 @@ impl List {
         self.load();
     }
 
+    // --------------------------------------------------------------------- recipes and stores
+
+    /// What to search for an ingredient: its name ("knoflook"), not the amount.
+    fn ingredient_query(item: &Value) -> String {
+        ui::unescape(item["name"]["singular"].as_str().or(item["text"].as_str()).unwrap_or(""))
+    }
+
+    /// Enter on an ingredient: the products for it, to choose from.
+    fn ingredient_search(&mut self, item: &Value) -> Step {
+        let q = Self::ingredient_query(item);
+        let _crumb = Crumb::push(q.clone());
+        let params = SearchParams { query: q, ..Default::default() };
+        let pages = Pages::search(params.clone(), Sort::Relevance, list_rows());
+        let mut list = List::new("", pages, Mode::Products { search: Some((params, Sort::Relevance)) });
+        list.bar = false;
+        nested(list.run())
+    }
+
+    /// + on an ingredient: the best match goes into the cart (batched like any +).
+    fn ingredient_add(&mut self, item: &Value) {
+        let q = Self::ingredient_query(item);
+        self.status(&c(format!("Finding “{q}”…"), DIM));
+        self.msg = match commands::best_match(&q, false, &[]) {
+            Ok(Some((p, _))) => self.cart.change(api::id(&p), api::title(&p), 1),
+            Ok(None) => c(format!("Nothing orderable found for “{q}”. Enter shows what there is."), RED),
+            Err(e) => c(format!("✗ {e}"), RED),
+        };
+    }
+
+    /// c in the stores list: another postal code.
+    fn change_postal_code(&mut self) {
+        let Some(pc) = self.input("Postal code: ") else { return };
+        if !api::valid_postal_code(&pc) {
+            self.msg = c(format!("“{pc}” isn't a Dutch postal code (like 3584AA)."), RED);
+            return;
+        }
+        self.status(&c("Finding stores…", DIM));
+        match api::stores(&pc, STORES_SHOWN) {
+            Ok(stores) => {
+                api::save_postal_code(&pc);
+                self.title = format!("Stores near {}", pc.to_uppercase());
+                self.pages = Pages::list(stores, self.pages.size);
+                self.mode = Mode::Stores;
+                self.page = 0;
+                self.sel = 0;
+                self.load();
+            }
+            Err(e) => self.msg = c(format!("✗ {e}"), RED),
+        }
+    }
+
     // --------------------------------------------------------------------- input
 
     /// A one-line text field in the status line. None when cancelled with Esc.
@@ -854,6 +979,120 @@ impl List {
         };
         let _ = execute!(std::io::stdout(), cursor::Hide);
         result
+    }
+}
+
+/// How many stores the stores view lists.
+const STORES_SHOWN: u64 = 20;
+
+/// A recipe: its ingredients as a list (Enter finds products, + adds the best match), p for the steps.
+pub fn show_recipe(r: &Value) -> Exit {
+    let title = ui::unescape(r["title"].as_str().unwrap_or("Recipe"));
+    let _crumb = Crumb::push(ui::truncate(&title, 30));
+    let facts = ui::recipe_facts(r);
+    let label = if facts.is_empty() { title } else { format!("{title} · {facts}") };
+    let items = r["ingredients"].as_array().cloned().unwrap_or_default();
+    List::new(label, Pages::list(items, list_rows()), Mode::Ingredients { recipe: r.clone() }).run()
+}
+
+/// The stores near a postal code.
+pub fn stores_view(postal_code: &str) -> Exit {
+    prepare_width();
+    screen(&c("Stores", BOLD), "", vec![String::new(), format!(" {}", c("Finding stores…", DIM))], "", &[]);
+    match api::stores(postal_code, STORES_SHOWN) {
+        Ok(stores) => {
+            let title = format!("Stores near {}", postal_code.to_uppercase());
+            List::new(title, Pages::list(stores, list_rows()), Mode::Stores).run()
+        }
+        Err(e) => message("Stores", &c(format!("✗ {e}"), RED)),
+    }
+}
+
+/// Lines of text to read, scrolled with the arrow keys; Esc goes back.
+pub fn show_text(title: &str, right: &str, lines: &[String]) -> Exit {
+    let _crumb = Crumb::push(ui::truncate(title, 30));
+    let mut top = 0usize;
+    let mut msg = String::new();
+    loop {
+        prepare_width();
+        let (w, h) = size();
+        let inner = if app::header_height() > 0 { w.saturating_sub(3) } else { w.saturating_sub(1) };
+        // wrap long plain lines to the width
+        let mut wrapped: Vec<String> = vec![];
+        for l in lines {
+            if ui::width(l) <= inner {
+                wrapped.push(format!(" {l}"));
+                continue;
+            }
+            let mut cur = String::new();
+            for word in ui::strip(l).split(' ') {
+                if ui::width(&cur) + ui::width(word) + 1 > inner.saturating_sub(3) && !cur.is_empty() {
+                    wrapped.push(format!(" {cur}"));
+                    cur = "   ".into();
+                }
+                if !cur.trim().is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+            }
+            wrapped.push(format!(" {cur}"));
+        }
+        let room = h.saturating_sub(app::header_height() + 4).max(3);
+        let last = wrapped.len().saturating_sub(room);
+        top = top.min(last);
+        let body: Vec<String> = wrapped.iter().skip(top).take(room).cloned().collect();
+        let pos = if wrapped.len() > room { c(format!("{}–{} of {}", top + 1, (top + room).min(wrapped.len()), wrapped.len()), DIM) } else { String::new() };
+        let right = if right.is_empty() { pos } else if pos.is_empty() { c(right, DIM) } else { format!("{}  ·  {pos}", c(right, DIM)) };
+        let title = c(title, BOLD);
+        screen(&title, &right, body.clone(), &msg, &[("↑↓", "scroll"), ("PgUp PgDn", "page"), ("Esc", "back")]);
+        let k = next_key();
+        let mut status = |s: &str| screen(&title, &right, body.clone(), s, &[]);
+        match app::global_key(&k, &mut status) {
+            Some(Global::Exit(Exit::Refresh)) | Some(Global::Done) => continue,
+            Some(Global::Exit(e)) => return e,
+            Some(Global::Msg(m)) => {
+                msg = m;
+                continue;
+            }
+            None => {}
+        }
+        match k.code {
+            KeyCode::Up | KeyCode::Char('k') => top = top.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => top = (top + 1).min(last),
+            KeyCode::PageUp | KeyCode::Left => top = top.saturating_sub(room),
+            KeyCode::PageDown | KeyCode::Right | KeyCode::Char(' ') => top = (top + room).min(last),
+            KeyCode::Home | KeyCode::Char('g') => top = 0,
+            KeyCode::End | KeyCode::Char('G') => top = last,
+            KeyCode::Null => {}
+            _ => {
+                if let Some(e) = leave_key(&k) {
+                    return e;
+                }
+            }
+        }
+    }
+}
+
+/// A question in its own screen (in the app: inside the frame). None when cancelled with Esc.
+pub fn ask(title: &str, label: &str, initial: &str) -> Option<String> {
+    let mut text = initial.to_string();
+    loop {
+        prepare_width();
+        let cursor = if ui::color_enabled() { "\x1b[7m \x1b[0m" } else { "_" };
+        let body = vec![String::new(), format!("  {}{text}{cursor}", c(label, BLUE))];
+        screen(&c(title, BOLD), "", body, "", &[("Enter", "go"), ("Esc", "back")]);
+        let k = next_key();
+        match k.code {
+            KeyCode::Enter => return Some(text.trim().to_string()),
+            KeyCode::Esc => return None,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return None,
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(ch) => text.push(ch),
+            _ => {}
+        }
     }
 }
 

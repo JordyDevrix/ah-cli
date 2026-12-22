@@ -44,15 +44,37 @@ bonus, cart, card · `src/tui.rs` full-screen views · `src/login.rs` · `src/co
 The welcome screen is drawn in `src/splash.rs` (original lettering of the name, no AH artwork). See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together.
 
+### Releases
+
+Every push to `main`, including a merged pull request, is released automatically by
+`.forgejo/workflows/release.yml`. The workflow runs the tests, picks the next [semver](https://semver.org)
+version from the commits since the last `vX.Y.Z` tag, sets it in `Cargo.toml` with a `Release vX.Y.Z [skip ci]`
+commit, tags it, and publishes a release with the commit list and a Linux x86-64 binary.
+
+| Commits since the last release | Version |
+|---|---|
+| A `BREAKING CHANGE:` line, a `type!:` subject (`feat!: …`), or `[major]` anywhere | major: 1.4.2 → 2.0.0 |
+| A subject starting with `feat:` or `feat(scope):`, or `[minor]` anywhere | minor: 1.4.2 → 1.5.0 |
+| Anything else | patch: 1.4.2 → 1.4.3 |
+
+`sh scripts/next-version.sh` prints what the next push would release. Pull requests get the tests and
+clippy (`.forgejo/workflows/test.yml`). If `main` is a protected branch, the release needs a repository secret
+`RELEASE_TOKEN` with permission to push to it.
+
 ## Usage
 
 ```sh
-ah                                  # the full-screen app: views on 1–6, : for commands, ? for help (see below)
+ah                                  # the full-screen app: views on 1–9, : for commands, ? for help (see below)
 ah search hagelslag                 # (alias: ah s) opens the app at a live search; arrow keys, + to add
 ah search kaas --bonus --sort price # sort: relevance | price | price-desc | unit-price | name
 ah search pindakaas --vegan -n 20   # also --organic, --vegetarian, -c <category id>
 ah product 1607                     # product details (--open for ah.nl, --json for raw)
 ah bonus                            # this week's offers; `ah bonus koffie`, `ah bonus -c kaas`
+ah bonus --mine                     # your own offers: personal ones + products you buy that are on offer
+ah bought                           # products you bought before ("Eerder gekocht"), to buy again
+ah recipe lasagne                   # Allerhande recipes; `ah recipe 1202418` shows one with its steps
+ah store 3584AA                     # stores nearest to a postal code, with opening hours (remembered)
+ah map                              # every store on a map; `ah map utrecht` starts at Utrecht
 ah categories brood                 # category ids for `search -c`
 ah suggest hagel                    # search suggestions
 
@@ -82,8 +104,8 @@ the bottom.
 
 | Key | |
 |---|---|
-| 1 – 6 | Search, Offers, Cart, Categories, Bonuskaart, Account (0: home) |
-| : | a command, with Tab completion: `:search kaas`, `:add 2x melk, kaas`, `:product 1607`, `:offers koffie`, `:cart`, `:card`, `:q` |
+| 1 – 9 | Search, Offers, Cart, Categories, Bonuskaart, Account, Bought, Recipes, Stores (0: home) |
+| : | a command, with Tab completion: `:search kaas`, `:add 2x melk, kaas`, `:product 1607`, `:offers koffie`, `:mine`, `:recipes lasagne`, `:stores 3584AA`, `:cart`, `:card`, `:q` |
 | / | search |
 | ? | all keys |
 | Esc | back (q too; q at a top-level view quits) |
@@ -120,6 +142,42 @@ The product page (Enter, or `ah product <id>`) takes + / a, − and o too, and s
 Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the commands just print one page.
 
 `ah` opens with a short animation; any key skips it, `AH_NO_SPLASH=1` turns it off.
+
+### Your offers, bought before, recipes and stores
+
+- **Your offers** (`m` in Offers, `ah bonus --mine`): the personal offers AH put on your Bonuskaart, and one
+  entry with the products you bought before that are on offer this week. Your personal offers also come
+  first in the normal offer list. Needs a login.
+- **Bought before** (7, `ah bought`): every product you bought, to add again with `+`. Needs a login. Kept in
+  memory only, never on disk.
+- **Recipes** (8, `ah recipe …`): Allerhande recipes. Enter shows the ingredients; on an ingredient, `+` adds
+  the best matching product to your cart and Enter shows all products for it; `p` shows the preparation.
+- **Stores** (9, `ah store 3584AA`): the AH stores nearest to a postal code, with today's hours and two weeks
+  of opening hours (holidays included). The postal code is remembered in `~/.config/ah-cli/store.json`
+  (mode 600); `ah store --forget` removes it. `c` in the list picks another one.
+
+### Store map
+
+`ah map` (or `:map`, or `m` in the Stores list) shows all 1,100 AH stores on a map of the Netherlands, drawn
+with braille characters, so it works in any terminal with a Unicode font:
+
+| Key / mouse | Does |
+|---|---|
+| `+` `-`, mouse wheel | zoom (the wheel zooms where the pointer is) |
+| arrow keys, `hjkl`, drag | move the map |
+| `/` | find a town, street, postal code or store; Enter or a click jumps there |
+| click, `Tab` / `Shift-Tab` | select a store; the status line shows its address and today's hours |
+| `Enter`, click again | the store's address and opening hours |
+| `f` / `o` | only supermarkets, AH to go or AH XL / only the stores open now |
+| `w` | the whole country again |
+
+Supermarkets are blue, AH to go green, AH XL orange. Zoomed in, stores get their names. The whole store list is
+fetched in one request and kept for a day, so moving around the map sends nothing to AH. A full postal code
+(`3584AA`) asks AH for the nearest store; everything else is found in that list. The coast and borders are
+Natural Earth's public-domain map data.
+
+Not available: activating personal offers (no documented call; AH assigns them to your card itself) and stock or
+shelf location per store (not found in the API).
 
 ### Bonuskaart barcode
 

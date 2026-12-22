@@ -558,6 +558,306 @@ pub fn cart_table(b: &Value, items: &[Value], start: usize) -> String {
     out
 }
 
+// ------------------------------------------------------------------------- recipes
+
+/// Text with HTML entities decoded: AH's recipe texts contain some ("&#188; tl" for "¼ tl").
+pub fn unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let decoded = tail.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let name = &tail[1..end];
+            let ch = if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = name.strip_prefix('#') {
+                dec.parse().ok().and_then(char::from_u32)
+            } else {
+                match name {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "frac12" => Some('½'),
+                    "frac14" => Some('¼'),
+                    "frac34" => Some('¾'),
+                    "deg" => Some('°'),
+                    "eacute" => Some('é'),
+                    "euml" => Some('ë'),
+                    "iuml" => Some('ï'),
+                    "ouml" => Some('ö'),
+                    "uuml" => Some('ü'),
+                    _ => None,
+                }
+            };
+            ch.map(|c| (c, end + 1))
+        });
+        match decoded {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &tail[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn text_of(v: &Value) -> String {
+    unescape(v.as_str().unwrap_or(""))
+}
+
+fn rating(r: &Value) -> String {
+    match (r["rating"]["average"].as_f64(), r["rating"]["count"].as_u64()) {
+        (Some(a), Some(n)) if n > 0 => format!("★ {a:.1} ({n})"),
+        _ => String::new(),
+    }
+}
+
+/// Allerhande recipes, numbered from `start`.
+pub fn recipe_table(items: &[Value], start: usize, caption: Option<&str>) -> String {
+    let cols = [col("#", Align::Right), flex("Recipe"), col("Rating", Align::Left), col("ID", Align::Right)];
+    let rows = items
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            vec![
+                c((start + i).to_string(), DIM).into(),
+                Cell::Plain(text_of(&r["title"]), ""),
+                c(rating(r), YELLOW_DIM).into(),
+                c(r["id"].to_string(), BLUE).into(),
+            ]
+        })
+        .collect();
+    table(None, &cols, rows, caption)
+}
+
+/// A recipe's ingredients, numbered from `start`, with the name ah searches for.
+pub fn ingredient_table(items: &[Value], start: usize) -> String {
+    let cols = [col("#", Align::Right), flex("Ingredient"), col("Searches for", Align::Left)];
+    let rows = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            vec![
+                c((start + i).to_string(), DIM).into(),
+                Cell::Plain(text_of(&it["text"]), ""),
+                c(text_of(&it["name"]["singular"]), DIM).into(),
+            ]
+        })
+        .collect();
+    table(None, &cols, rows, None)
+}
+
+/// "40 min · 4 servings".
+pub fn recipe_facts(r: &Value) -> String {
+    let mut facts = vec![];
+    if let Some(t) = r["cookTime"].as_u64() {
+        facts.push(format!("{t} min"));
+    }
+    if let Some(n) = r["servings"]["number"].as_u64() {
+        facts.push(format!("{n} servings"));
+    }
+    facts.join(" · ")
+}
+
+/// A recipe's ingredients, one per line: "2 tenen knoflook".
+pub fn ingredient_lines(r: &Value) -> Vec<String> {
+    r["ingredients"].as_array().into_iter().flatten().filter_map(|i| i["text"].as_str().map(unescape)).collect()
+}
+
+/// A whole recipe: facts, description, ingredients and the steps.
+pub fn recipe_panel(r: &Value) -> String {
+    let mut lines = vec![c(text_of(&r["title"]), BOLD)];
+    let facts = recipe_facts(r);
+    if !facts.is_empty() {
+        lines.push(c(facts, DIM));
+    }
+    if let Some(d) = r["description"].as_str().filter(|d| !d.is_empty()) {
+        lines.push(String::new());
+        lines.push(unescape(d));
+    }
+    lines.push(String::new());
+    lines.push(c("Ingredients", BOLD));
+    lines.extend(ingredient_lines(r).iter().map(|i| format!("  • {i}")));
+    let steps: Vec<&str> = r["preparation"]["steps"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !steps.is_empty() {
+        lines.push(String::new());
+        lines.push(c("Preparation", BOLD));
+        lines.extend(steps.iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, unescape(s))));
+    }
+    lines.push(String::new());
+    lines.push(c(format!("Recipe {} · Allerhande, by Albert Heijn", r["id"]), DIM));
+    panel(&lines, None)
+}
+
+// ------------------------------------------------------------------------- stores
+
+/// "406 m", "1.3 km".
+pub fn distance(meters: Option<u64>) -> String {
+    match meters {
+        Some(m) if m < 1000 => format!("{m} m"),
+        Some(m) => format!("{:.1} km", m as f64 / 1000.0),
+        None => String::new(),
+    }
+}
+
+fn store_kind(s: &Value) -> String {
+    match s["storeType"].as_str().unwrap_or("") {
+        "REGULAR" => "supermarket".into(),
+        "TOGO" => "AH to go".into(),
+        "XL" => "AH XL".into(),
+        other => other.replace('_', " ").to_lowercase(),
+    }
+}
+
+fn store_address(s: &Value) -> String {
+    let a = &s["address"];
+    let street = format!("{} {}", a["street"].as_str().unwrap_or(""), a["houseNumber"].as_str().unwrap_or(""));
+    format!("{}, {}", street.trim(), a["city"].as_str().unwrap_or(""))
+}
+
+/// The opening days AH gives (two weeks, in groups per week) as one list.
+fn opening_days(s: &Value) -> Vec<Value> {
+    s["openingDays"].as_array().into_iter().flatten().flat_map(|w| w.as_array().cloned().unwrap_or_default()).collect()
+}
+
+/// "08:00 – 22:00", or "closed".
+fn hours(day: &Value) -> String {
+    match (day["openingHour"]["openFrom"].as_str(), day["openingHour"]["openUntil"].as_str()) {
+        (Some(f), Some(u)) => format!("{f} – {u}"),
+        _ => "closed".into(),
+    }
+}
+
+/// Today, as the opening days write it ("2026-12-22").
+fn today() -> String {
+    crate::cache::iso_date(crate::api::now())
+}
+
+/// Whether an opening day is past, today or ahead, by its date: AH's own PAST / CURRENT / FUTURE are as of
+/// when the answer was made, which may be a cached answer from yesterday.
+fn when(day: &Value, today: &str) -> &'static str {
+    match day["date"].as_str() {
+        Some(d) if d < today => "PAST",
+        Some(d) if d == today => "CURRENT",
+        Some(_) => "FUTURE",
+        None => match day["type"].as_str() {
+            Some("PAST") => "PAST",
+            Some("CURRENT") => "CURRENT",
+            _ => "FUTURE",
+        },
+    }
+}
+
+/// A store's opening day `today`, if AH gave it.
+pub fn store_day(s: &Value, today: &str) -> Option<Value> {
+    opening_days(s).into_iter().find(|d| when(d, today) == "CURRENT")
+}
+
+/// Is the store open at `clock` ("14:05") on `today`? Closing at or before opening means after midnight.
+pub fn open_at(s: &Value, today: &str, clock: &str) -> bool {
+    let Some(day) = store_day(s, today) else { return false };
+    match (day["openingHour"]["openFrom"].as_str(), day["openingHour"]["openUntil"].as_str()) {
+        (Some(from), Some(until)) if until > from => from <= clock && clock < until,
+        (Some(from), Some(_)) => from <= clock,
+        _ => false,
+    }
+}
+
+/// Today's opening hours of a store.
+pub fn store_today(s: &Value) -> String {
+    store_today_on(s, &today())
+}
+
+fn store_today_on(s: &Value, today: &str) -> String {
+    store_day(s, today).map(|d| hours(&d)).unwrap_or_default()
+}
+
+/// Stores, nearest first, numbered from `start`.
+pub fn store_table(stores: &[Value], start: usize, caption: Option<&str>) -> String {
+    let cols = [
+        col("#", Align::Right),
+        flex("Store"),
+        col("Kind", Align::Left),
+        flex("Address"),
+        col("Distance", Align::Right),
+        col("Today", Align::Left),
+    ];
+    let rows = stores
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let today = store_today(s);
+            vec![
+                c((start + i).to_string(), DIM).into(),
+                Cell::Plain(s["name"].as_str().unwrap_or("").to_string(), BOLD),
+                c(store_kind(s), DIM).into(),
+                Cell::Plain(store_address(s), ""),
+                c(distance(s["distance"].as_u64()), DIM).into(),
+                c(&today, if today == "closed" { RED } else { GREEN }).into(),
+            ]
+        })
+        .collect();
+    table(None, &cols, rows, caption)
+}
+
+/// "di 22 dec" for "2026-12-22" and "dinsdag".
+fn day_label(day: &Value) -> String {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"];
+    let name: String = day["dayName"].as_str().unwrap_or("").chars().take(2).collect();
+    let date = day["date"].as_str().unwrap_or("");
+    let mut parts = date.split('-').skip(1);
+    let (m, d) = (parts.next().and_then(|m| m.parse::<usize>().ok()), parts.next().and_then(|d| d.parse::<u32>().ok()));
+    match (m, d) {
+        (Some(m @ 1..=12), Some(d)) => format!("{name} {d:>2} {}", MONTHS[m - 1]),
+        _ => format!("{name} {date}"),
+    }
+}
+
+/// One store: address, phone and the opening hours from today on.
+pub fn store_panel(s: &Value) -> String {
+    store_panel_on(s, &today())
+}
+
+fn store_panel_on(s: &Value, today: &str) -> String {
+    let row = |k: &str, v: String| format!("{}{v}", c(format!("{k:<11}"), DIM));
+    let mut lines = vec![format!("{}  {}", c(format!("AH {}", s["name"].as_str().unwrap_or("")), BOLD), c(store_kind(s), DIM))];
+    lines.push(String::new());
+    let a = &s["address"];
+    lines.push(row("Address", format!("{}, {}", store_address(s), a["postalCode"].as_str().unwrap_or(""))));
+    if let Some(p) = s["phone"].as_str() {
+        lines.push(row("Phone", p.to_string()));
+    }
+    if let Some(m) = s["distance"].as_u64() {
+        lines.push(row("Distance", distance(Some(m))));
+    }
+    lines.push(String::new());
+    lines.push(c("Opening hours", BOLD));
+    for day in opening_days(s).iter().filter(|d| when(d, today) != "PAST").take(8) {
+        let h = hours(day);
+        let line = format!("  {}   {h}", day_label(day));
+        lines.push(match (when(day, today), h.as_str()) {
+            ("CURRENT", _) => c(format!("{line}   today"), BOLD),
+            (_, "closed") => c(line, RED),
+            _ => line,
+        });
+    }
+    lines.push(String::new());
+    lines.push(c(format!("Store {}", s["id"]), DIM));
+    panel(&lines, None)
+}
+
 /// Product categories, numbered from `start`.
 pub fn category_table(cats: &[Value], start: usize) -> String {
     let cols = [col("#", Align::Right), flex("Category"), col("Products", Align::Right), col("ID", Align::Right)];
@@ -623,6 +923,58 @@ pub fn segment_table(segs: &[Value], start: usize, caption: Option<&str>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store() -> Value {
+        serde_json::json!({
+            "id": 1322, "name": "Utrecht Burg Reigerstraat", "storeType": "REGULAR", "distance": 1315, "phone": "030",
+            "address": {"street": "Burg Reigerstraat", "houseNumber": "57", "postalCode": "3581KM", "city": "Utrecht"},
+            "openingDays": [[
+                {"date": "2026-12-21", "dayName": "maandag", "type": "PAST", "openingHour": {"openFrom": "08:00", "openUntil": "22:00"}},
+                {"date": "2026-12-22", "dayName": "dinsdag", "type": "CURRENT", "openingHour": {"openFrom": "08:00", "openUntil": "21:00"}}
+            ], [
+                {"date": "2026-12-25", "dayName": "vrijdag", "type": "FUTURE", "openingHour": null}
+            ]]
+        })
+    }
+
+    #[test]
+    fn stores_show_today_and_the_days_ahead() {
+        let s = store();
+        assert_eq!(store_today_on(&s, "2026-12-22"), "08:00 – 21:00");
+        assert_eq!(store_today_on(&s, "2026-12-21"), "08:00 – 22:00", "today goes by the date, not AH's CURRENT");
+        assert_eq!(store_today_on(&s, "2026-12-25"), "closed");
+        assert!(open_at(&s, "2026-12-22", "08:00") && open_at(&s, "2026-12-22", "20:59"));
+        assert!(!open_at(&s, "2026-12-22", "07:59") && !open_at(&s, "2026-12-22", "21:00"));
+        assert!(!open_at(&s, "2026-12-25", "12:00"), "closed on the holiday");
+        assert!(!open_at(&s, "2027-01-04", "12:00"), "no hours known: not shown as open");
+        let late = serde_json::json!({"openingDays": [[{"date": "2026-12-22", "openingHour": {"openFrom": "07:00", "openUntil": "00:00"}}]]});
+        assert!(open_at(&late, "2026-12-22", "23:30"), "open until midnight");
+        let panel = strip(&store_panel_on(&s, "2026-12-22"));
+        assert!(panel.contains("di 22 dec   08:00 – 21:00   today"));
+        assert!(panel.contains("vr 25 dec   closed"), "holidays show as closed");
+        assert!(!panel.contains("ma 21 dec"), "past days are left out");
+        assert!(strip(&store_table(&[s], 1, None)).contains("Burg Reigerstraat 57, Utrecht"));
+        assert_eq!(distance(Some(406)), "406 m");
+        assert_eq!(distance(Some(1315)), "1.3 km");
+    }
+
+    #[test]
+    fn recipes_show_ingredients_and_steps() {
+        let r = serde_json::json!({
+            "id": 1202418, "title": "Gehaktbal", "cookTime": 40, "servings": {"number": 4},
+            "ingredients": [{"text": "2 tenen knoflook"}, {"text": "500 g gehakt"}],
+            "preparation": {"steps": ["Verwarm de oven voor op 175 °C.", "Kneed het gehakt."]}
+        });
+        let p = strip(&recipe_panel(&r));
+        assert!(p.contains("40 min · 4 servings"));
+        assert!(p.contains("• 2 tenen knoflook") && p.contains("2. Kneed het gehakt."));
+        assert_eq!(ingredient_lines(&r), vec!["2 tenen knoflook", "500 g gehakt"]);
+        assert_eq!(unescape("&#188; tl nootmuskaat"), "¼ tl nootmuskaat");
+        assert_eq!(unescape("&#xBD; ui &amp; 175 &deg;C"), "½ ui & 175 °C");
+        assert_eq!(unescape("AT&T & co &unknown; &"), "AT&T & co &unknown; &", "anything else stays");
+        let t = strip(&recipe_table(&[serde_json::json!({"id": 1, "title": "Lasagne", "rating": {"average": 4.25, "count": 12}})], 1, None));
+        assert!(t.contains("Lasagne") && t.contains("★ 4.2 (12)"));
+    }
 
     #[test]
     fn formats_euros() {

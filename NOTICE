@@ -46,3 +46,9 @@ and it is not affiliated with Albert Heijn B.V. or Ahold Delhaize in any way. "A
 describe what the program works with. ah-cli does not contain any Albert Heijn logo, artwork,
 source code or documentation. It talks to the same public endpoints the AH app uses, as your own
 client, with your own account.
+
+Map data
+--------
+The coast and borders in the store map (src/map_outline.txt) are simplified from Natural Earth's
+1:10m "admin 0 countries (lakes)" data, which is in the public domain (naturalearthdata.com).
+The store locations are not part of ah-cli: they are fetched from AH's API when the map is opened.

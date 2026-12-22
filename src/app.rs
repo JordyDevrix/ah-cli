@@ -1,5 +1,5 @@
 //! The full-screen app, in the spirit of k9s: a header with your account, cart and the bonus week, views
-//! you switch between with one key (1–6), `:` for commands, `/` to search, `?` for help, Esc to go back.
+//! you switch between with one key (1–9), `:` for commands, `/` to search, `?` for help, Esc to go back.
 //!
 //! `ah` opens it at the home view; `ah search …`, `ah bonus`, `ah cart`, `ah product …` and `ah card` open
 //! it at that view. Without a terminal those commands print plain text instead.
@@ -32,6 +32,8 @@ pub struct SearchStart {
 #[derive(Clone, Default)]
 pub struct OfferFilter {
     pub all: bool,
+    /// Only your own: personal offers and the products you buy that are on offer.
+    pub mine: bool,
     pub category: Option<String>,
     pub text: String,
 }
@@ -47,6 +49,15 @@ pub enum View {
     Card(Option<(Vec<u8>, String)>),
     Account,
     Product(u64),
+    /// Products you bought before.
+    Bought,
+    /// Recipes matching a text (empty: ask for one).
+    Recipes(String),
+    Recipe(u64),
+    /// Stores near a postal code (None: the remembered one, or ask; empty: ask).
+    Stores(Option<String>),
+    /// The store map, centred on a store, or at the first place a search finds ("utrecht", "3584AA").
+    Map(Option<u64>, String),
 }
 
 impl View {
@@ -60,18 +71,26 @@ impl View {
             View::Card(_) => "bonuskaart",
             View::Account => "account",
             View::Product(_) => "product",
+            View::Bought => "bought",
+            View::Recipes(_) => "recipes",
+            View::Recipe(_) => "recipe",
+            View::Stores(_) => "stores",
+            View::Map(..) => "map",
         }
     }
 }
 
 /// The views on the number keys, with what they're for.
-const MENU: [(char, &str, &str); 6] = [
+const MENU: [(char, &str, &str); 9] = [
     ('1', "Search", "Find products and add them to your cart"),
-    ('2', "Offers", "This week's bonus offers"),
+    ('2', "Offers", "This week's bonus offers; m for your own"),
     ('3', "Cart", "Your cart: change quantities, check out on ah.nl"),
     ('4', "Categories", "Browse products by category"),
     ('5', "Bonuskaart", "Your card as a barcode, to scan at the till"),
     ('6', "Account", "Log in or out"),
+    ('7', "Bought", "Products you bought before, to buy again"),
+    ('8', "Recipes", "Allerhande recipes, and their ingredients"),
+    ('9', "Stores", "Stores near you, with opening hours"),
 ];
 
 fn menu_view(key: char) -> Option<View> {
@@ -83,6 +102,9 @@ fn menu_view(key: char) -> Option<View> {
         '4' => View::Categories(String::new()),
         '5' => View::Card(None),
         '6' => View::Account,
+        '7' => View::Bought,
+        '8' => View::Recipes(String::new()),
+        '9' => View::Stores(None),
         _ => return None,
     })
 }
@@ -185,9 +207,9 @@ pub fn header(width: usize) -> Vec<String> {
         format!("{} {}{pad}", c(format!("<{k}>"), BLUE), c(what, DIM))
     };
     let cols = [
-        [key("1", "Search"), key("2", "Offers"), key("3", "Cart"), key("0", "Home")],
-        [key("4", "Categories"), key("5", "Bonuskaart"), key("6", "Account"), key("Esc", "back")],
-        [key(":", "command"), key("/", "search"), key("?", "help"), key("Ctrl-C", "quit")],
+        [key("1", "Search"), key("2", "Offers"), key("3", "Cart"), key("4", "Categories")],
+        [key("5", "Bonuskaart"), key("6", "Account"), key("7", "Bought"), key("8", "Recipes")],
+        [key("9", "Stores"), key("0", "Home"), key(":", "command"), key("?", "help")],
     ];
     (0..4)
         .map(|i| {
@@ -250,7 +272,7 @@ pub fn global_key(k: &KeyEvent, status: &mut dyn FnMut(&str)) -> Option<Global> 
         return None;
     }
     match k.code {
-        KeyCode::Char(ch @ '0'..='6') => Some(Global::Exit(Exit::Go(menu_view(ch)?))),
+        KeyCode::Char(ch @ '0'..='9') => Some(Global::Exit(Exit::Go(menu_view(ch)?))),
         KeyCode::Char(':') => Some(command(status)),
         KeyCode::Char('?') => {
             help();
@@ -263,9 +285,9 @@ pub fn global_key(k: &KeyEvent, status: &mut dyn FnMut(&str)) -> Option<Global> 
 // ------------------------------------------------------------------------- commands
 
 /// Words the command line knows, for Tab.
-const COMMANDS: [&str; 15] = [
-    "search", "offers", "bonus", "cart", "categories", "card", "account", "login", "logout", "product", "add", "home",
-    "help", "refresh", "quit",
+const COMMANDS: [&str; 20] = [
+    "search", "offers", "mine", "bonus", "cart", "categories", "card", "account", "login", "logout", "product", "add",
+    "bought", "recipes", "stores", "map", "home", "help", "refresh", "quit",
 ];
 
 /// The commands the first word of a command line can still become.
@@ -307,6 +329,16 @@ fn parse_command(line: &str) -> Result<Global, String> {
             page: 0,
         }))),
         "b" | "bonus" | "offers" => go(View::Offers(OfferFilter { text: rest.to_string(), ..Default::default() })),
+        "mine" => go(View::Offers(OfferFilter { mine: true, ..Default::default() })),
+        "bought" | "history" | "eerder" => go(View::Bought),
+        "r" | "recipe" | "recipes" => match rest.parse::<u64>() {
+            Ok(id) => go(View::Recipe(id)),
+            Err(_) => go(View::Recipes(rest.to_string())),
+        },
+        "map" | "kaart" => go(View::Map(None, rest.to_string())),
+        "store" | "stores" if rest.is_empty() => go(View::Stores(None)),
+        "store" | "stores" if api::valid_postal_code(rest) => go(View::Stores(Some(rest.to_string()))),
+        "store" | "stores" => Err(format!("“{rest}” isn't a Dutch postal code (like 3584AA).")),
         "c" | "cart" => go(View::Cart),
         "cat" | "categories" => go(View::Categories(rest.to_string())),
         "card" | "bonuskaart" => go(View::Card(None)),
@@ -323,7 +355,7 @@ fn parse_command(line: &str) -> Result<Global, String> {
             Ok(Global::Done)
         }
         "q" | "quit" | "exit" | "q!" => Ok(Global::Exit(Exit::Quit)),
-        other => Err(format!("Unknown command “{other}”. Try search, offers, cart, card, add … or help.")),
+        other => Err(format!("Unknown command “{other}”. Try search, offers, mine, cart, recipes, stores, add … or help.")),
     }
 }
 
@@ -391,7 +423,18 @@ fn help() {
     };
     let mut left = section(
         "Views",
-        &[("1", "Search"), ("2", "Offers this week"), ("3", "Cart"), ("4", "Categories"), ("5", "Bonuskaart"), ("6", "Account"), ("0", "Home")],
+        &[
+            ("1", "Search"),
+            ("2", "Offers (m: your own)"),
+            ("3", "Cart"),
+            ("4", "Categories"),
+            ("5", "Bonuskaart"),
+            ("6", "Account"),
+            ("7", "Bought before"),
+            ("8", "Recipes"),
+            ("9", "Stores"),
+            ("0", "Home"),
+        ],
     );
     left.extend(section(
         "Everywhere",
@@ -416,6 +459,10 @@ fn help() {
             (":add …", "add the best match: add 2x melk, kaas"),
             (":product ID", "a product"),
             (":offers …", "offers, optionally filtered"),
+            (":mine", "your own offers"),
+            (":recipes …", "recipes; :recipe ID for one"),
+            (":stores PC", "stores near a postal code"),
+            (":map", "every store on a map (m in Stores)"),
             (":cart :card", "cart, Bonuskaart"),
             (":q", "quit"),
         ],
@@ -493,14 +540,59 @@ fn open(view: &View) -> Exit {
                 .starting_at(start.page)
                 .run()
         }
-        View::Offers(filter) => match api::bonus_segments() {
+        View::Offers(filter) => match commands::load_offers(filter) {
             Ok(segs) => {
-                let segs = commands::filter_offers(segs, filter);
-                let title = if filter.text.is_empty() { "Offers this week".to_string() } else { format!("Offers: “{}”", filter.text) };
-                List::new(title, Pages::list(segs, tui::list_rows()), Mode::Offers).run()
+                let title = match (filter.mine, filter.text.is_empty()) {
+                    (true, _) => "Your offers this week".to_string(),
+                    (false, true) => "Offers this week".to_string(),
+                    (false, false) => format!("Offers: “{}”", filter.text),
+                };
+                List::new(title, Pages::list(segs, tui::list_rows()), Mode::Offers { mine: filter.mine }).run()
             }
-            Err(e) => tui::message("Offers", &c(format!("✗ {e}"), RED)),
+            Err(e) => tui::message(if filter.mine { "Your offers" } else { "Offers" }, &c(format!("✗ {e}"), RED)),
         },
+        View::Bought => {
+            if !api::is_logged_in() {
+                return tui::message("Bought before", &format!("Your purchase history needs a login. Press {} to log in.", c("6", BOLD)));
+            }
+            let params = SearchParams { previously_bought: true, ..Default::default() };
+            let pages = Pages::search(params, Sort::Relevance, tui::list_rows());
+            List::new("Bought before", pages, Mode::Products { search: None }).run()
+        }
+        View::Recipes(text) => {
+            let text = if text.trim().is_empty() {
+                match tui::ask("Recipes", "What do you want to cook? ", "") {
+                    Some(t) if !t.is_empty() => t,
+                    _ => return Exit::Back,
+                }
+            } else {
+                text.clone()
+            };
+            match api::recipe_search(&text, 0, commands::RECIPE_BATCH) {
+                Ok((items, total)) => {
+                    let more = if total > items.len() as u64 { format!("  (the first {} of {total})", items.len()) } else { String::new() };
+                    List::new(format!("Recipes: “{text}”{more}"), Pages::list(items, tui::list_rows()), Mode::Recipes).run()
+                }
+                Err(e) => tui::message("Recipes", &c(format!("✗ {e}"), RED)),
+            }
+        }
+        View::Recipe(id) => match api::recipe(*id) {
+            Ok(r) => tui::show_recipe(&r),
+            Err(e) => tui::message("Recipe", &c(format!("✗ {e}"), RED)),
+        },
+        View::Map(focus, place) => crate::map::run(*focus, place),
+        View::Stores(pc) => {
+            let pc = match pc.clone().filter(|p| !p.is_empty()).or_else(|| pc.is_none().then(api::saved_postal_code).flatten()) {
+                Some(pc) => pc,
+                None => match tui::ask("Stores", "Your postal code (e.g. 3584AA): ", "") {
+                    Some(pc) if api::valid_postal_code(&pc) => pc,
+                    Some(pc) if !pc.is_empty() => return tui::message("Stores", &c(format!("“{pc}” isn't a Dutch postal code."), RED)),
+                    _ => return Exit::Back,
+                },
+            };
+            api::save_postal_code(&pc);
+            tui::stores_view(&pc)
+        }
         View::Cart => match api::basket() {
             Ok(b) => {
                 let title = if api::is_logged_in() { "Your cart" } else { "Cart (anonymous: press 6 to log in)" };
@@ -569,7 +661,7 @@ fn home() -> Exit {
             "",
             body.clone(),
             &msg,
-            &[("↑↓", "select"), ("Enter", "open"), ("1–6", "jump"), (":", "command"), ("?", "help"), ("q", "quit")],
+            &[("↑↓", "select"), ("Enter", "open"), ("1–9", "jump"), (":", "command"), ("?", "help"), ("q", "quit")],
         );
         let k = tui::next_key();
         msg.clear();
@@ -666,6 +758,14 @@ mod tests {
         assert_eq!(go("login"), Some("account"));
         assert_eq!(go("product 1607"), Some("product"));
         assert_eq!(go("home"), Some("home"));
+        assert_eq!(go("mine"), Some("offers"));
+        assert_eq!(go("bought"), Some("bought"));
+        assert_eq!(go("recipes lasagne"), Some("recipes"));
+        assert_eq!(go("recipe 1202418"), Some("recipe"));
+        assert_eq!(go("stores 3584 AA"), Some("stores"));
+        assert_eq!(go("stores"), Some("stores"));
+        assert_eq!(go("map"), Some("map"));
+        assert!(parse_command("stores utrecht").is_err(), "not a postal code");
         assert!(matches!(parse_command("q"), Ok(Global::Exit(Exit::Quit))));
         assert!(parse_command("product abc").is_err());
         assert!(parse_command("add").is_err());
@@ -698,7 +798,8 @@ mod tests {
         assert_eq!(menu_view('1').map(|v| v.name()), Some("search"));
         assert_eq!(menu_view('3').map(|v| v.name()), Some("cart"));
         assert_eq!(menu_view('0').map(|v| v.name()), Some("home"));
-        assert!(menu_view('7').is_none());
+        assert_eq!(menu_view('9').map(|v| v.name()), Some("stores"));
+        assert!(menu_view('x').is_none());
         assert!(MENU.iter().all(|(k, _, _)| menu_view(*k).is_some()));
     }
 

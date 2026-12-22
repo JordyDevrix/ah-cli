@@ -1,0 +1,98 @@
+# Every push to main (a direct push or a merged pull request) becomes a new semver release:
+#
+#   1. test: cargo test and clippy must pass
+#   2. scripts/next-version.sh picks the version from the commits since the last vX.Y.Z tag:
+#        BREAKING CHANGE, "feat!:" or [major]  ->  major     feat: or [minor]  ->  minor     else  ->  patch
+#   3. Cargo.toml and Cargo.lock get that version in a "Release vX.Y.Z [skip ci]" commit on main
+#   4. the commit is tagged vX.Y.Z, and a Forgejo release is made with the commit list and a Linux binary
+#
+# Pushing to main needs write access. The automatic token has it unless main is a protected branch; then add
+# a repository secret RELEASE_TOKEN (a token with repository write access, of a user allowed to push to main).
+name: release
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    runs-on: docker
+    container:
+      image: rust:1-bookworm
+    # the release commit itself must not release again
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    env:
+      TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      SERVER: ${{ github.server_url }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check out main with its history and tags
+        run: |
+          host=${SERVER#https://}
+          git clone --branch main "https://release-bot:${TOKEN}@${host}/${REPO}.git" .
+          git checkout --quiet "${{ github.sha }}"
+          git fetch --quiet --tags
+
+      - name: Test
+        run: |
+          rustup component add clippy
+          cargo test --locked
+          cargo clippy --locked --all-targets
+
+      - name: Pick the version
+        id: version
+        run: |
+          version=$(sh scripts/next-version.sh)
+          if [ -z "$version" ]; then echo "Nothing new since the last tag."; fi
+          if git rev-parse --quiet --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version exists already."; version=""
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Next version: ${version:-none}"
+
+      - name: Commit the version and tag it
+        if: steps.version.outputs.version != ''
+        run: |
+          v=${{ steps.version.outputs.version }}
+          git config user.name "release-bot"
+          git config user.email "release-bot@noreply.invalid"
+          # releases are cut from main as it is now; if main moved on meanwhile the push below fails safely
+          git switch --quiet main
+          git reset --quiet --hard "${{ github.sha }}"
+          sed -i "0,/^version = \".*\"/s//version = \"$v\"/" Cargo.toml
+          # the package's own entry in Cargo.lock: the line after name = "ah-cli"
+          sed -i "/^name = \"ah-cli\"$/{n;s/^version = \".*\"/version = \"$v\"/}" Cargo.lock
+          cargo metadata --locked --offline --format-version 1 >/dev/null # the lock file still fits
+          if ! git diff --quiet; then
+            git commit --quiet -am "Release v$v [skip ci]"
+          fi
+          git tag -a "v$v" -m "v$v"
+          git push --quiet origin main "v$v"
+
+      - name: Build the Linux binary
+        if: steps.version.outputs.version != ''
+        run: |
+          cargo build --release --locked
+          v=${{ steps.version.outputs.version }}
+          mkdir dist
+          cp target/release/ah "dist/ah-$v-x86_64-linux-gnu"
+          (cd dist && sha256sum "ah-$v-x86_64-linux-gnu" > "ah-$v-x86_64-linux-gnu.sha256")
+
+      - name: Make the release
+        if: steps.version.outputs.version != ''
+        run: |
+          apt-get update -qq && apt-get install -y -qq jq >/dev/null
+          v=${{ steps.version.outputs.version }}
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "v$v^" 2>/dev/null || true)
+          range=${prev:+$prev..}v$v
+          notes=$(git log --no-merges --format='- %s' "$range" | grep -v '^- Release v[0-9]' || true)
+          api="$SERVER/api/v1/repos/$REPO"
+          body=$(jq -n --arg tag "v$v" --arg notes "${notes:-No changes listed.}" \
+            '{tag_name: $tag, name: $tag, body: ("## Changes\n\n" + $notes)}')
+          id=$(curl -fsS -X POST -H "Authorization: token $TOKEN" -H "Content-Type: application/json" \
+            -d "$body" "$api/releases" | jq -r .id)
+          for f in dist/*; do
+            curl -fsS -X POST -H "Authorization: token $TOKEN" \
+              -F "attachment=@$f" "$api/releases/$id/assets?name=$(basename "$f")" >/dev/null
+          done
+          echo "Released v$v: $SERVER/$REPO/releases/tag/v$v"

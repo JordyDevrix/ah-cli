@@ -361,6 +361,8 @@ pub struct SearchParams {
     pub bonus: bool,
     pub category: Option<u64>,
     pub properties: Vec<&'static str>,
+    /// Only products you bought before ("Eerder gekocht"); needs a login.
+    pub previously_bought: bool,
 }
 
 #[derive(Clone)]
@@ -381,8 +383,13 @@ pub fn search(p: &SearchParams, page: u64, size: u64) -> Result<SearchPage> {
     if !p.properties.is_empty() {
         input["properties"] = json!(p.properties.join(","));
     }
-    let key = crate::cache::key(&crate::cache::SEARCH, &json!(search_key(&input)));
-    let r = crate::cache::get(&crate::cache::SEARCH, &key, || {
+    if p.previously_bought {
+        input["previouslyBought"] = json!(true);
+    }
+    // purchase history is personal: memory only
+    let policy = if p.previously_bought { &crate::cache::BOUGHT } else { &crate::cache::SEARCH };
+    let key = crate::cache::key(policy, &json!(search_key(&input)));
+    let r = crate::cache::get(policy, &key, || {
         let q = format!(
             "query($i: ProductSearchInput!) {{ productSearch(input: $i) {{ page {{ totalElements totalPages }} products {{ {PRODUCT_FIELDS} }} }} }}"
         );
@@ -513,6 +520,113 @@ pub fn member() -> Option<Value> {
 }
 
 // ------------------------------------------------------------------------- bonus card
+
+// ------------------------------------------------------------------------- personal offers
+
+/// Products you bought before that are on offer this week ("Eerder gekocht" on the app's bonus page), as
+/// product ids. Personal: not cached. Needs a login.
+pub fn bought_on_offer() -> Result<Vec<u64>> {
+    if !is_logged_in() {
+        return Err(ApiError::Auth("Log in to see the offers on products you bought before.".into()));
+    }
+    let date = crate::cache::iso_date(crate::cache::week_start(now()));
+    let path = format!("/mobile-services/bonuspage/v2/section/previously-bought?application=AHWEBSHOP&date={date}");
+    let d = authed("GET", &path, None, 20.0)?;
+    Ok(d["bonusGroupOrProducts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["product"]["webshopId"].as_u64())
+        .collect())
+}
+
+// ------------------------------------------------------------------------- recipes
+
+const RECIPE_SUMMARY: &str = "id title slug rating { average count }";
+
+/// Allerhande recipes matching a text, `size` from `start`; and how many match in all.
+pub fn recipe_search(text: &str, start: u64, size: u64) -> Result<(Vec<Value>, u64)> {
+    let params = json!({"searchText": text.trim(), "start": start, "size": size});
+    let key = crate::cache::key(&crate::cache::RECIPES, &json!({"search": search_key(&json!({"query": text})), "start": start, "size": size}));
+    let r = crate::cache::get(&crate::cache::RECIPES, &key, || {
+        let q = format!("query($p: RecipeSearchParams!) {{ recipeSearch(query: $p) {{ result {{ {RECIPE_SUMMARY} }} page {{ total }} }} }}");
+        Ok(gql(&q, json!({"p": params}))?["recipeSearch"].clone())
+    })?;
+    Ok((r["result"].as_array().cloned().unwrap_or_default(), r["page"]["total"].as_u64().unwrap_or(0)))
+}
+
+/// One recipe with its ingredients and steps.
+pub fn recipe(id: u64) -> Result<Value> {
+    let key = crate::cache::key(&crate::cache::RECIPES, &json!({"recipe": id}));
+    crate::cache::get(&crate::cache::RECIPES, &key, || {
+        let q = "query($id: Int!) { recipe(id: $id) { id title description cookTime servings { number }
+                   ingredients { text quantity name { singular plural } } preparation { steps } } }";
+        let r = gql(q, json!({"id": id}))?["recipe"].clone();
+        if r.is_null() {
+            return Err(ApiError::Other(format!("No recipe with id {id}")));
+        }
+        Ok(r)
+    })
+}
+
+// ------------------------------------------------------------------------- stores
+
+/// AH stores nearest to a Dutch postal code, nearest first, with two weeks of opening hours.
+pub fn stores(postal_code: &str, limit: u64) -> Result<Vec<Value>> {
+    let pc: String = postal_code.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+    let key = crate::cache::key(&crate::cache::STORES, &json!({"postalCode": pc, "limit": limit}));
+    let r = crate::cache::get(&crate::cache::STORES, &key, || {
+        let q = "query($f: StoresFilterInput, $n: Int) { storesSearch(filter: $f, limit: $n) { result {
+                   id name storeType distance phone
+                   address { street houseNumber postalCode city }
+                   openingDays { date dayName type openingHour { openFrom openUntil } }
+                   services { code description } } } }";
+        Ok(gql(q, json!({"f": {"postalCode": pc}, "n": limit}))?["storesSearch"]["result"].clone())
+    })?;
+    Ok(r.as_array().cloned().unwrap_or_default())
+}
+
+/// Every AH store with its location and opening hours, for the map. One request, cached for a day.
+pub fn all_stores() -> Result<Vec<Value>> {
+    let key = crate::cache::key(&crate::cache::ALL_STORES, &json!({"all": true}));
+    let r = crate::cache::get(&crate::cache::ALL_STORES, &key, || {
+        let q = "query($f: StoresFilterInput, $n: Int) { storesSearch(filter: $f, limit: $n) { result {
+                   id name storeType phone
+                   address { street houseNumber postalCode city }
+                   geoLocation { latitude longitude }
+                   openingDays { date dayName type openingHour { openFrom openUntil } }
+                   services { code description } } } }";
+        // the middle of the country, and a limit well above the number of stores (1,096 in December 2026)
+        let f = json!({"location": {"latitude": 52.1, "longitude": 5.3}});
+        Ok(gql(q, json!({"f": f, "n": 5000}))?["storesSearch"]["result"].clone())
+    })?;
+    Ok(r.as_array().cloned().unwrap_or_default())
+}
+
+/// A Dutch postal code: 4 digits, then 2 letters ("3584 AA" or "3584aa").
+pub fn valid_postal_code(pc: &str) -> bool {
+    let s: Vec<char> = pc.chars().filter(|c| !c.is_whitespace()).collect();
+    s.len() == 6 && s[..4].iter().all(char::is_ascii_digit) && s[4..].iter().all(char::is_ascii_alphabetic)
+}
+
+fn store_file() -> PathBuf {
+    config_dir().join("store.json")
+}
+
+/// The postal code last used for stores, kept on this machine (mode 600).
+pub fn saved_postal_code() -> Option<String> {
+    let v: Value = serde_json::from_str(&fs::read_to_string(store_file()).ok()?).ok()?;
+    v["postalCode"].as_str().map(str::to_string)
+}
+
+pub fn forget_postal_code() {
+    let _ = fs::remove_file(store_file());
+}
+
+pub fn save_postal_code(pc: &str) {
+    let pc: String = pc.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+    let _ = write_private(&store_file(), &json!({ "postalCode": pc }).to_string());
+}
 
 fn card_file() -> PathBuf {
     config_dir().join("card.json")

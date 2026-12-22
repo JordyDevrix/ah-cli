@@ -3,6 +3,7 @@
 
 mod api;
 mod app;
+mod map;
 mod barcode;
 mod cache;
 mod commands;
@@ -20,7 +21,7 @@ use clap_complete::engine::ArgValueCompleter;
 /// Shown in `ah --help`, the shell's welcome and the login steps.
 pub const UNOFFICIAL: &str = "Unofficial solo project, not made, maintained or sponsored by Albert Heijn";
 
-const AFTER_HELP: &str = "Run `ah` without arguments for the full-screen app (keys: 1–6 views, : commands, ? help). Shell completion: `ah completion --install`.\n\n\
+const AFTER_HELP: &str = "Run `ah` without arguments for the full-screen app (keys: 1–9 views, : commands, ? help). Shell completion: `ah completion --install`.\n\n\
 ah-cli is an unofficial solo project. It is not made, maintained, endorsed or sponsored by Albert Heijn \
 and is not affiliated with Albert Heijn B.V. or Ahold Delhaize. \"Albert Heijn\" and \"AH\" are their trademarks. \
 Licensed under the AGPL-3.0-or-later.";
@@ -74,6 +75,51 @@ pub enum Cmd {
     /// Browse this week's bonus offers
     #[command(alias = "b")]
     Bonus(BonusArgs),
+    /// Products you bought before ("Eerder gekocht"), to buy again (needs a login)
+    #[command(aliases = ["history", "eerder"])]
+    Bought {
+        /// Page to show
+        #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+        page: u64,
+        /// Products per page
+        #[arg(short = 'n', long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..=100))]
+        size: u64,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search Allerhande recipes, or show one by id with its ingredients and steps
+    #[command(alias = "recipes")]
+    Recipe {
+        /// What to cook ("lasagne", "kip curry"), or a recipe id
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// AH stores near a postal code, with opening hours
+    #[command(alias = "stores")]
+    Store {
+        /// Dutch postal code, e.g. 3584AA (remembered for next time)
+        #[arg(value_name = "POSTAL_CODE")]
+        postal_code: Option<String>,
+        /// Stores to show
+        #[arg(short = 'n', long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=50))]
+        size: u64,
+        /// Forget the remembered postal code
+        #[arg(long)]
+        forget: bool,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every AH store on a map of the Netherlands: zoom with + and - or the mouse wheel, / to find a place
+    #[command(alias = "kaart")]
+    Map {
+        /// A town, street, postal code or store to start at, e.g. utrecht or 3584AA
+        place: Vec<String>,
+    },
     /// List product categories and their ids (for `search -c`)
     Categories {
         /// Only categories with matches for this search
@@ -215,6 +261,9 @@ pub struct BonusArgs {
     /// Also show Etos/Gall, free-delivery deals and 'Feestfavoriet' labels
     #[arg(short, long)]
     pub all: bool,
+    /// Only your own offers: your personal offers and the products you buy that are on offer (needs a login)
+    #[arg(short, long, conflicts_with = "all")]
+    pub mine: bool,
     /// List bonus categories and exit
     #[arg(long)]
     pub categories: bool,
@@ -329,6 +378,10 @@ pub fn run(cli: Cli) -> CmdResult {
         Some(Cmd::Product { id, open, json }) => c::product(id, open, json),
         Some(Cmd::Bonus(a)) => c::bonus(a),
         Some(Cmd::Categories { query, json }) => c::categories(&query.join(" "), json),
+        Some(Cmd::Bought { page, size, json }) => c::bought(page, size, json),
+        Some(Cmd::Recipe { query, json }) => c::recipe(&query.join(" "), json),
+        Some(Cmd::Store { postal_code, size, forget, json }) => c::store(postal_code, size, forget, json),
+        Some(Cmd::Map { place }) => c::map(place.join(" ")),
         Some(Cmd::Suggest { text }) => {
             for s in api::suggestions(&text.join(" "), 10.0) {
                 println!("{s}");
@@ -400,6 +453,14 @@ mod tests {
         assert!(matches!(parse(&["product", "1607", "--json"]).unwrap().cmd, Some(Cmd::Product { id: 1607, json: true, .. })));
         assert!(matches!(parse(&["logout"]).unwrap().cmd, Some(Cmd::Logout)));
         assert!(matches!(parse(&["bonuskaart"]).unwrap().cmd, Some(Cmd::Card { number: None, forget: false })));
+        assert!(matches!(parse(&["history"]).unwrap().cmd, Some(Cmd::Bought { page: 1, size: 15, json: false })));
+        assert!(matches!(parse(&["recipes", "kip", "curry"]).unwrap().cmd, Some(Cmd::Recipe { .. })));
+        assert!(matches!(parse(&["stores", "3584AA", "-n", "3"]).unwrap().cmd, Some(Cmd::Store { size: 3, .. })));
+        assert!(matches!(parse(&["kaart", "den", "haag"]).unwrap().cmd, Some(Cmd::Map { place }) if place == ["den", "haag"]));
+        match parse(&["bonus", "--mine"]).unwrap().cmd {
+            Some(Cmd::Bonus(a)) => assert!(a.mine && !a.all),
+            _ => panic!("expected bonus"),
+        }
     }
 
     #[test]
@@ -409,6 +470,8 @@ mod tests {
         assert!(parse(&["cart", "set", "melk", "-1"]).is_err());
         assert!(parse(&["cart", "remove", "melk", "-q", "0"]).is_err());
         assert!(parse(&["suggest"]).is_err());
+        assert!(parse(&["recipe"]).is_err(), "a recipe needs a text or id");
+        assert!(parse(&["bonus", "--mine", "--all"]).is_err(), "--mine and --all conflict");
         assert!(parse(&["frobnicate"]).is_err());
     }
 

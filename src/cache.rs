@@ -39,6 +39,14 @@ pub const PRODUCT: Policy = Policy { name: "product", ttl: 6.0 * HOUR, disk: tru
 /// This week's offers. Logged in they can include personal offers, so the key includes the account scope
 /// and the cache is cleared at login and logout.
 pub const OFFERS: Policy = Policy { name: "offers", ttl: 6.0 * HOUR, disk: true, weekly: true };
+/// Your purchase history ("Eerder gekocht"): personal, so in memory only, for this process.
+pub const BOUGHT: Policy = Policy { name: "bought", ttl: 10.0 * 60.0, disk: false, weekly: false };
+/// Allerhande recipes: public, and they rarely change.
+pub const RECIPES: Policy = Policy { name: "recipes", ttl: DAY, disk: true, weekly: false };
+/// Stores near a postal code, with their opening hours (holiday hours are announced days ahead).
+pub const STORES: Policy = Policy { name: "stores", ttl: 12.0 * HOUR, disk: true, weekly: false };
+/// Every store, for the map: one request (about 270 KB) for all 1,100 of them.
+pub const ALL_STORES: Policy = Policy { name: "allstores", ttl: DAY, disk: true, weekly: false };
 /// Category facets for a search.
 pub const FACETS: Policy = Policy { name: "facets", ttl: DAY, disk: true, weekly: false };
 /// Search suggestions for shell completion: words for product names hardly ever change.
@@ -148,6 +156,42 @@ pub fn week_start(t: f64) -> f64 {
         // 1970-01-01 was a Thursday; UTC is close enough here
         let days = (t / DAY).floor();
         (days - (days + 3.0).rem_euclid(7.0)) * DAY
+    }
+}
+
+/// "2026-12-21" for a time, in local time.
+pub fn iso_date(t: f64) -> String {
+    #[cfg(unix)]
+    {
+        let tm = local(t);
+        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+    }
+    #[cfg(not(unix))]
+    {
+        let z = (t / DAY).floor() as i64 + 719_468;
+        let doe = z.rem_euclid(146_097);
+        let era = z.div_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+}
+
+/// "14:05" for a time, in local time, whatever day it is.
+pub fn hour_minute(t: f64) -> String {
+    #[cfg(unix)]
+    {
+        let tm = local(t);
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+    #[cfg(not(unix))]
+    {
+        let s = (t.rem_euclid(DAY)) as u64;
+        format!("{:02}:{:02}", s / 3600, s / 60 % 60)
     }
 }
 

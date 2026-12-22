@@ -30,7 +30,8 @@ renders in the terminal, and keeps a few small files in the user's own config an
 | `api.rs` | Everything that touches the network: one shared HTTPS connection, tokens and their refresh, GraphQL and REST calls, the remembered cart, the bonus card number, and small helpers that read product fields. No other module builds a request. |
 | `cache.rs` | Caching of AH's answers in memory and on disk, with a lifetime per kind of data and expiry at the start of each bonus week; older data as a stand-in when AH can't be reached; the request log. |
 | `commands.rs` | One function per command (`search`, `product`, `bonus`, `cart …`, `card`, …). Decides between the app and plain output, matches free text to products for `cart add`, and pages through results. |
-| `app.rs` | The full-screen app (`ah` with no arguments, or `ah search …` and friends in a terminal): the views and how to switch between them (1–6, Esc, q), the header, breadcrumbs, the `:` command line and the help screen. |
+| `map.rs` | The store map: projection, braille drawing with clipped lines, markers and labels that don't overlap, search over towns, streets and stores, keys and mouse. The coast and borders are in `map_outline.txt` (Natural Earth, public domain, simplified to about 1,000 points). |
+| `app.rs` | The full-screen app (`ah` with no arguments, or `ah search …` and friends in a terminal): the views and how to switch between them (1–9, Esc, q), the header, breadcrumbs, the `:` command line and the help screen. |
 | `tui.rs` | The views themselves: product lists, offers, categories, the cart, the product picker, the product page and the Bonuskaart, and the frame they are drawn in. Every view returns how it was left (`Exit`: back, quit, or another view), so `app.rs` decides where to go next. Owns raw mode and the alternate screen, restored on drop (also when panicking). |
 | `ui.rs` | Rendering without I/O: colours (with 256-colour fallback and `NO_COLOR`), tables that fit the terminal, panels, title bars, key labels, prices in Dutch notation. |
 | `shell.rs` | Whether stdin and stdout are a terminal, and a plain one-line prompt (for `cart clear`). |
@@ -91,8 +92,9 @@ ah-cli writes only to the user's own directories. On Linux these are `~/.config/
 |---|---|---|
 | config `session.json` | Login tokens (access, refresh, expiry). Mode 600. | Until `ah logout`. |
 | config `card.json` | The Bonuskaart number, so the barcode works offline. Mode 600. | Until `ah card --forget` or `ah logout`. |
+| config `store.json` | The postal code last used for stores. Mode 600. | Until `ah store --forget`. |
 | cache `anonymous.json` | An anonymous token for use without logging in. Mode 600. | Reused until shortly before it expires. |
-| cache `api/*.json` | Cached answers: searches, product details, offers, facets, suggestions. Mode 600. | Hours to 7 days by kind, see [caching](API_USAGE.md#caching); files older than a week are deleted; cleared at login and logout. |
+| cache `api/*.json` | Cached answers: searches, product details, offers, facets, suggestions, recipes, stores. Mode 600. | Hours to 7 days by kind, see [caching](API_USAGE.md#caching); files older than a week are deleted; cleared at login and logout. |
 | cache `cooldown` | The time until which nothing is sent, after AH answered `429`. | Until that time. |
 | cache `categories.json`, `bonus-categories.json` | Category names and ids for completion and `-c`. | Refreshed after 24 h and 6 h. |
 | cache `history` | The command history of the earlier interactive shell (versions before the app). No longer written. | Kept; safe to delete. |
@@ -136,4 +138,9 @@ puts it on the `PATH` and installs shell completion; it is safe to run again. Te
   and saving, reading and forgetting a card number.
 
 Behaviour that needs a real terminal (the animation, full-screen lists, live search) was also checked by
-driving the binary through a pseudo-terminal.
+driving the binary through a pseudo-terminal. The recipes, stores, your offers and bought-before views were checked that way
+against the live API (personal data only by its shape and counts).
+
+Pull requests run the tests and clippy in Forgejo Actions (`.forgejo/workflows/test.yml`); every push to
+`main` runs them again before it is released (`.forgejo/workflows/release.yml`, see
+[decision 16](DECISIONS.md#16-releases-on-every-push-to-main-versioned-by-semver-december-2026)).

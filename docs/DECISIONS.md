@@ -4,6 +4,73 @@ Each entry gives the choice, the reason, and the alternatives that were consider
 
 ---
 
+## 17. A store map drawn in braille, with the mouse (December 2026)
+
+**Choice.** `ah map` draws all AH stores on a map of the Netherlands in braille characters (2 × 4 dots per
+character), with a public-domain outline (Natural Earth, simplified to about 1,000 points and built into the
+binary). Keys and the mouse zoom and move it. A search over the store list finds towns, streets, postal codes
+and stores.
+
+**Why not real map tiles.** Street maps from OpenStreetMap or similar would mean a second outside service
+that sees where the user looks, under its own usage rules. Pictures in the terminal (sixel, kitty) work only
+in some terminals. Braille works in every terminal with a Unicode font and fits the rest of the app.
+
+**Requests.** All stores come in one request (about 270 KB compressed), cached for a day. Moving, zooming,
+filtering and searching use that list and send nothing. Only a full postal code asks AH for the nearest store,
+because AH has no call to look up a postal code's location. "Today" and "open now" are worked out from the
+dates in the answer, not from AH's own today marker, so a cached answer from yesterday still shows the right
+hours.
+
+**Mouse.** Mouse reporting is switched on only while the map is shown, and switched off when leaving it, also
+on a crash, so the terminal's own selection and scrolling work everywhere else.
+
+---
+
+## 16. Releases on every push to main, versioned by semver (December 2026)
+
+**Choice.** A Forgejo Actions workflow releases every push to `main`: tests first, then the next version
+from the commits since the last tag (`feat:` → minor, `BREAKING CHANGE` / `type!:` → major, otherwise patch;
+`[minor]` / `[major]` work in any message), a version commit, a tag and a release with a Linux binary.
+
+**Why.** Users of a client for an undocumented API need to know which version they run when AH changes
+something: `ah --version` and the release list must match. Deciding the version from the commits means a
+release needs no manual step and no one forgets to bump `Cargo.toml`.
+
+**How it is kept safe.**
+- Nothing is released unless `cargo test` and clippy pass on that exact commit.
+- The version commit carries `[skip ci]` and is skipped by the workflow, so a release never triggers another.
+- If `main` moves on during a release, the push is refused and nothing is tagged; the next push releases both.
+- The workflow uses no third-party actions, only git, cargo, curl and jq in the official Rust image, so
+  nothing outside this repository runs with its token.
+- The version rules live in `scripts/next-version.sh`, so anyone can run them locally.
+
+---
+
+## 15. Your offers, bought before, recipes and stores (December 2026)
+
+**Choice.** Four features from the AH app, each a view in the app and a plain command: your own offers
+(`m` in Offers, `ah bonus --mine`), products you bought before (`ah bought`), Allerhande recipes with their
+ingredients (`ah recipe`), and stores with opening hours (`ah store`).
+
+**How the calls were found.** Other open-source AH clients document the purchase-history search, the
+personal bonus page and the recipe queries. The store search wasn't documented anywhere, and AH has switched
+off GraphQL introspection. It was found from the API's own error messages ("Cannot query field …", "Did you
+mean …"), with read-only queries only. Every call was then checked against the live API before code was
+written.
+
+**Left out on purpose.**
+- *Activating personal offers.* No documented call, and the personal offers AH returns are already
+  assigned to the card. Calls that change an account are not guessed.
+- *Stock and shelf location per store.* Not found in any source or error message.
+- *Adding a whole recipe to the cart at once.* Recipes list pantry items (salt, oil, water) and amounts in
+  kitchen units. Per ingredient, `+` adds the best match and Enter shows the choices, so the user decides.
+
+**Privacy.** Purchase history and the products-you-buy-on-offer list are personal, so they are never written
+to disk (decision 12). Recipes and stores are public and cached on disk. The postal code for stores is kept
+only because the user typed it, in a file only they can read, and `ah store --forget` removes it.
+
+---
+
 ## 14. + and - in the app are batched (December 2026)
 
 **Choice.** Pressing `+` or `-` updates the screen at once, but the change goes to AH only 0.6 s after the

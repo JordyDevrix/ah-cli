@@ -33,6 +33,11 @@ such as appie-go, albert-heijn-wrapper and AppiePy.
 | Offers | GraphQL `bonusSegments`, `bonusCategories` |
 | Account | GraphQL `member { name emailAddress }` (only for `ah whoami`, the login message and the name in the app's header, once per start) |
 | Bonuskaart | GraphQL `member { cards { bonus } }` |
+| Bought before | GraphQL `productSearch(input: {previouslyBought: true, page, size})` |
+| Your offers | Personal offers come with `bonusSegments` (segment type `PERSONAL_BONUS`). Products you bought that are on offer: REST `GET /mobile-services/bonuspage/v2/section/previously-bought?application=AHWEBSHOP&date=<bonus week start>` |
+| Recipes | GraphQL `recipeSearch(query: {searchText, start, size}) { result page { total } }`, `recipe(id) { ingredients preparation { steps } … }` |
+| Stores | GraphQL `storesSearch(filter: {postalCode}, limit) { result { name address distance openingDays … } }` |
+| Store map | GraphQL `storesSearch(filter: {location: {latitude, longitude}}, limit: 5000)` with `geoLocation`: every store (1,096) in one answer, about 270 KB compressed |
 | Suggestions, categories | REST `GET /mobile-services/product/search/v2/suggestions?query=…`, facets of `…/search/v2` |
 
 The client identifies itself with the same headers as the Android app (`User-Agent: Appie/…`,
@@ -55,11 +60,17 @@ lifetime in [Caching](#caching), by this or any other `ah` process on the machin
 | `ah categories` | 0 most of the time: a 24-hour disk cache |
 | View the cart | 1, or 0 right after a change (the change returned the new cart) |
 | Change the cart | 1 (adding, or setting a quantity, returns the new cart, which is then reused); taking one out reuses a cart seen in the last 20 seconds, else 1 more to read the quantity first |
+| `ah bought`, Bought view | 1 per page viewed, 0 when looked at earlier in the same run (memory only: it's personal) |
+| Your offers (`m`, `--mine`) | The offers (0 when cached) plus 1 for the products you bought that are on offer (not cached: personal) |
+| `ah recipe lasagne`, Recipes view | 1 for up to 60 recipes, 0 when cached; opening a recipe 1, 0 when cached |
+| `+` on a recipe ingredient | 1 search to find the best match (0 when cached), then the batched cart change below |
+| `ah store 3584AA`, Stores view | 1 for 20 stores with their hours, 0 when cached; opening a store 0 |
+| `ah map`, the store map | 1 for every store, once a day (cached on disk); zooming, moving, filtering and finding a town, street or store 0. Finding a whole postal code 1 (cached 12 h) |
 | `+` / `-` in the app, pressed quickly | 1 for the whole burst: the presses add up on screen, and 0.6 s after the last one a single request sets the final quantities. Measured: 5 × `+` sends one `basketItemsAdd` of 5, and `+ + -` sends one `basketItemsUpdate`. Plus 1 cart read first when the cart wasn't seen in the last 20 seconds |
 | `ah cart add 2x melk` | 1–2 searches to find the best match (2 with `--bonus`), 0 when cached; then 1 to add |
 | The app's header (cart total) | 1 small cart-total request when the app starts (0 when the cart was seen in the last 5 minutes); after that it shows the cart from the last cart change, without asking again |
 | The app's header (account name) | 1 request when the app starts, logged in only |
-| Switching views (1–6, Esc) | Nothing beyond what the view itself loads, which goes through the same caches |
+| Switching views (1–9, Esc) | Nothing beyond what the view itself loads, which goes through the same caches |
 | Tab completion of a product name | 1 suggestions request (2 s timeout), only from 2 letters; 0 when cached (7 days) |
 | `ah card` | 1, or 0 offline (the number is kept locally) |
 
@@ -83,6 +94,10 @@ public data, on disk, so separate `ah` commands and the app share them.
 | Product details, the products of an offer | Memory + disk | 6 hours, never past a new bonus week | Details change rarely; prices and offers with the week |
 | This week's offers | Memory + disk, per account scope | 6 hours, never past a new bonus week | The offers are set per bonus week |
 | Category facets of a search | Memory + disk | 24 hours | They rarely change |
+| Recipes (searches and details) | Memory + disk | 24 hours | Recipes rarely change |
+| Stores near a postal code, with opening hours | Memory + disk | 12 hours | Holiday hours are announced days ahead |
+| Every store, for the map | Memory + disk | 24 hours | Stores rarely open or close; "today" is worked out from the dates, so a day-old answer still shows the right hours |
+| Products you bought before | Memory only | 10 minutes, this run only | Personal: never written to disk |
 | Search suggestions (completion) | Memory + disk | 7 days | Product words hardly change |
 | Product and offer category lists | Disk | 24 h and 6 h | They rarely change |
 | The cart | Memory only | Reused for up to 20 s before a change, 5 min for display | Every change returns the new cart. It is personal, and may change in the app at any moment, so it never goes to disk and is never trusted for long |

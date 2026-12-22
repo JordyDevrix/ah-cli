@@ -151,7 +151,6 @@ fn print_page(pages: &mut Pages, title: &str, page: u64) -> CmdResult {
     Ok(())
 }
 
-/// Full-screen view for as long as `f` runs.
 // ------------------------------------------------------------------------- bonus card
 
 pub fn card(number: Option<String>, forget: bool) -> CmdResult {
@@ -211,7 +210,7 @@ pub fn search(a: SearchArgs) -> CmdResult {
         return Err(fail("Give a search term, a --category or --bonus."));
     }
     let props = a.diet.properties();
-    let params = SearchParams { query: q.clone(), bonus: a.bonus, category: a.category, properties: props };
+    let params = SearchParams { query: q.clone(), bonus: a.bonus, category: a.category, properties: props, ..Default::default() };
     let mut pages = Pages::search(params.clone(), a.sort, a.size);
     if a.json {
         let items = pages.page(a.page - 1)?;
@@ -299,11 +298,11 @@ pub fn bonus(a: BonusArgs) -> CmdResult {
         print!("{}", ui::table(None, &cols, rows, None));
         return Ok(());
     }
-    let filter = OfferFilter { all: a.all, category: a.category.clone(), text: a.text.join(" ") };
+    let filter = OfferFilter { all: a.all, mine: a.mine, category: a.category.clone(), text: a.text.join(" ") };
     if interactive() && !a.json {
         return app::run(View::Offers(filter));
     }
-    let segs = filter_offers(with_spinner("Fetching offers…", api::bonus_segments)?, &filter);
+    let segs = with_spinner("Fetching offers…", || load_offers(&filter)).map_err(|e| fail(&e))?;
     if a.json {
         println!("{}", serde_json::to_string_pretty(&segs).unwrap());
         return Ok(());
@@ -314,13 +313,50 @@ pub fn bonus(a: BonusArgs) -> CmdResult {
     Ok(())
 }
 
-/// The offers `filter` asks for: only AH's own (unless `all`), in a category, matching a text.
+/// The offers `filter` asks for, fetched (and for `mine`, with the products you buy that are on offer).
+pub fn load_offers(filter: &OfferFilter) -> Result<Vec<Value>, String> {
+    let segs = api::bonus_segments().map_err(|e| e.to_string())?;
+    if !filter.mine {
+        return Ok(filter_offers(segs, filter));
+    }
+    if !api::is_logged_in() {
+        return Err(if app::active() { "Your own offers need a login: press 6 to log in." } else { "Your own offers need a login: run `ah login`." }.into());
+    }
+    let bought = api::bought_on_offer().map_err(|e| e.to_string())?;
+    Ok(filter_offers(mine_offers(segs, &bought), &OfferFilter { mine: false, all: true, ..filter.clone() }))
+}
+
+/// Your own offers: the personal ones on your Bonuskaart, then one entry with the products you bought before
+/// that are on offer this week.
+pub fn mine_offers(segs: Vec<Value>, bought: &[u64]) -> Vec<Value> {
+    let mut mine: Vec<Value> = segs.into_iter().filter(is_personal).collect();
+    if !bought.is_empty() {
+        mine.push(json!({
+            "id": 0,
+            "title": "Products you buy, on offer this week",
+            "category": "Eerder gekocht",
+            "segmentType": "PREVIOUSLY_BOUGHT",
+            "productIds": bought,
+            "productCount": bought.len(),
+            "discountLabels": [],
+        }));
+    }
+    mine
+}
+
+fn is_personal(s: &Value) -> bool {
+    s["segmentType"] == "PERSONAL_BONUS"
+}
+
+/// The offers `filter` asks for: only AH's own and your personal ones (unless `all`), in a category, matching
+/// a text. Personal offers come first.
 pub fn filter_offers(mut segs: Vec<Value>, filter: &OfferFilter) -> Vec<Value> {
     if !filter.all {
         segs.retain(|s| {
-            matches!(s["segmentType"].as_str(), Some("AH" | "AH_ONLINE_ONLY")) && s["promotionType"] != "INCENTIVE"
+            matches!(s["segmentType"].as_str(), Some("AH" | "AH_ONLINE_ONLY" | "PERSONAL_BONUS")) && s["promotionType"] != "INCENTIVE"
         });
     }
+    segs.sort_by_key(|s| !is_personal(s)); // stable: AH's order otherwise
     if let Some(cat) = &filter.category {
         let name = complete::cached_bonus_categories()
             .into_iter()
@@ -338,6 +374,101 @@ pub fn filter_offers(mut segs: Vec<Value>, filter: &OfferFilter) -> Vec<Value> {
         });
     }
     segs
+}
+
+// ------------------------------------------------------------------------- bought, recipes, stores
+
+pub fn bought(page: u64, size: u64, as_json: bool) -> CmdResult {
+    if !api::is_logged_in() {
+        return Err(fail(&format!("Your purchase history needs a login: {}", c("ah login", BOLD))));
+    }
+    let params = SearchParams { previously_bought: true, ..Default::default() };
+    if as_json {
+        let r = with_spinner("Loading…", || api::search(&params, page - 1, size))?;
+        let out = json!({"total": r.total, "pages": r.total_pages, "page": page, "products": r.products});
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return Ok(());
+    }
+    if !interactive() {
+        let mut pages = Pages::search(params, Sort::Relevance, size);
+        return print_page(&mut pages, "Bought before", page - 1);
+    }
+    app::run(View::Bought)
+}
+
+/// Recipes to show at once: AH's search is paged, but one request of this many covers most searches.
+pub const RECIPE_BATCH: u64 = 60;
+
+pub fn recipe(text: &str, as_json: bool) -> CmdResult {
+    if let Ok(id) = text.trim().parse::<u64>() {
+        let r = with_spinner("Loading recipe…", || api::recipe(id))?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            return Ok(());
+        }
+        if interactive() {
+            return app::run(View::Recipe(id));
+        }
+        print!("{}", ui::recipe_panel(&r));
+        return Ok(());
+    }
+    if interactive() && !as_json {
+        return app::run(View::Recipes(text.to_string()));
+    }
+    let (items, total) = with_spinner("Searching recipes…", || api::recipe_search(text, 0, 15))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({"total": total, "recipes": items})).unwrap());
+        return Ok(());
+    }
+    if items.is_empty() {
+        return Err(fail(&format!("No recipes found for “{text}”.")));
+    }
+    let caption = format!("{} of {total} recipes · ah recipe <ID> shows one", items.len());
+    print!("{}", ui::recipe_table(&items, 1, Some(&caption)));
+    Ok(())
+}
+
+/// `ah map [place]`: the store map, in the app.
+pub fn map(place: String) -> CmdResult {
+    if !interactive() {
+        return Err(fail("The map needs a terminal. For a list, use: ah store 3584AA"));
+    }
+    app::run(View::Map(None, place))
+}
+
+pub fn store(postal_code: Option<String>, size: u64, forget: bool, as_json: bool) -> CmdResult {
+    if forget {
+        api::forget_postal_code();
+        ui::success("Forgot the postal code.");
+        return Ok(());
+    }
+    let pc = match postal_code {
+        Some(pc) if api::valid_postal_code(&pc) => {
+            api::save_postal_code(&pc);
+            pc
+        }
+        Some(pc) => return Err(fail(&format!("“{pc}” isn't a Dutch postal code (like 3584AA)."))),
+        None => match api::saved_postal_code() {
+            Some(pc) => pc,
+            None if interactive() && !as_json => return app::run(View::Stores(None)),
+            None => return Err(fail(&format!("Give a postal code once: {} (it's remembered).", c("ah store 3584AA", BOLD)))),
+        },
+    };
+    if interactive() && !as_json {
+        return app::run(View::Stores(Some(pc)));
+    }
+    let stores = with_spinner("Finding stores…", || api::stores(&pc, size))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&stores).unwrap());
+        return Ok(());
+    }
+    let n = if stores.len() == 1 { "1 store".to_string() } else { format!("{} stores", stores.len()) };
+    let caption = format!("{n} nearest to {} · opening hours: today", pc.to_uppercase());
+    print!("{}", ui::store_table(&stores, 1, Some(&caption)));
+    if let Some(first) = stores.first() {
+        print!("{}", ui::store_panel(first));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------- cart
@@ -409,7 +540,7 @@ pub fn best_match(text: &str, bonus: bool, props: &[&'static str]) -> api::Resul
     if let Ok(id) = text.parse::<u64>() {
         return Ok(api::product(id).map(|p| (p.clone(), vec![p])));
     }
-    let base = SearchParams { query: text.to_string(), bonus: false, category: None, properties: props.to_vec() };
+    let base = SearchParams { query: text.to_string(), properties: props.to_vec(), ..Default::default() };
     let mut results = api::search(&base, 0, 30)?.products;
     if bonus {
         results.extend(api::search(&SearchParams { bonus: true, ..base.clone() }, 0, 30)?.products);
@@ -608,6 +739,23 @@ mod tests {
     }
 
     #[test]
+    fn personal_offers_come_first_and_mine_adds_what_you_buy() {
+        let segs = vec![
+            json!({"id": 1, "title": "Kaas", "segmentType": "AH"}),
+            json!({"id": 2, "title": "Voor jou", "segmentType": "PERSONAL_BONUS"}),
+            json!({"id": 3, "title": "Etos", "segmentType": "ETOS"}),
+        ];
+        let shown = filter_offers(segs.clone(), &OfferFilter::default());
+        let ids: Vec<i64> = shown.iter().map(|s| s["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![2, 1], "personal first, Etos only with --all");
+        let mine = mine_offers(segs.clone(), &[1608, 420727]);
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine[0]["title"], "Voor jou");
+        assert_eq!(mine[1]["productIds"], json!([1608, 420727]));
+        assert_eq!(mine_offers(segs, &[]).len(), 1, "no entry for bought products when there are none");
+    }
+
+    #[test]
     fn splits_quantities() {
         assert_eq!(split_quantity("2x melk", 1), (2, "melk".into()));
         assert_eq!(split_quantity(" kaas x3 ", 1), (3, "kaas".into()));
@@ -622,7 +770,7 @@ mod tests {
             json!({"title": "Etos deal", "category": "Drogist", "segmentType": "PARTNER"}),
             json!({"title": "Persoonlijk", "category": "Kaas", "segmentType": "AH", "promotionType": "INCENTIVE"}),
         ];
-        let f = |all, text: &str| filter_offers(segs.clone(), &OfferFilter { all, category: None, text: text.into() }).len();
+        let f = |all, text: &str| filter_offers(segs.clone(), &OfferFilter { all, text: text.into(), ..Default::default() }).len();
         assert_eq!(f(false, ""), 2, "AH's own offers only");
         assert_eq!(f(true, ""), 4);
         assert_eq!(f(false, "kaas"), 1, "title or category");
