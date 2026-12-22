@@ -118,6 +118,13 @@ pub fn cart_rows() -> u64 {
 
 // ------------------------------------------------------------------------- lists
 
+/// When to search after a key press at `now`: after a pause in typing, but never sooner than
+/// `SEARCH_GAP` after the previous search.
+fn search_at(now: Instant, last_search: Option<Instant>) -> Instant {
+    let soon = now + SEARCH_DELAY;
+    last_search.map_or(soon, |t| soon.max(t + SEARCH_GAP))
+}
+
 pub enum Mode {
     /// Search results or an offer's products; `search` allows `/` for a new search.
     Products { search: Option<(SearchParams, Sort)> },
@@ -141,10 +148,16 @@ pub struct List {
     query: Option<String>,
     bar: bool,
     due: Option<Instant>,
+    /// When the last search was sent, to keep searches at least `SEARCH_GAP` apart.
+    last_search: Option<Instant>,
 }
 
 /// How long to wait after the last key press before searching.
-const SEARCH_DELAY: Duration = Duration::from_millis(300);
+const SEARCH_DELAY: Duration = Duration::from_millis(500);
+/// The least time between two searches while typing, so slow typing doesn't search on every letter.
+const SEARCH_GAP: Duration = Duration::from_millis(1000);
+/// Shorter queries aren't searched (one letter matches everything).
+const MIN_QUERY: usize = 2;
 
 enum Step {
     Stay,
@@ -158,7 +171,7 @@ impl List {
             _ => None,
         };
         let bar = query.is_some();
-        List { title: title.into(), pages, mode, page: 0, sel: 0, items: vec![], msg: String::new(), query, bar, due: None }
+        List { title: title.into(), pages, mode, page: 0, sel: 0, items: vec![], msg: String::new(), query, bar, due: None, last_search: None }
     }
 
     pub fn starting_at(mut self, page: u64) -> Self {
@@ -166,27 +179,59 @@ impl List {
         self
     }
 
-    fn help(&self) -> &'static str {
+    fn help(&self) -> &'static [(&'static str, &'static str)] {
         match &self.mode {
-            Mode::Products { search: Some(_) } if self.bar => {
-                "type to search · ↑↓ select · ←→ page · + add to cart · - one less · Enter details · Tab more keys · Esc quit"
+            Mode::Products { search: Some(_) } if self.bar => &[
+                ("↑↓", "select"),
+                ("←→", "page"),
+                ("+", "add to cart"),
+                ("-", "one less"),
+                ("Enter", "details"),
+                ("Tab", "more keys"),
+                ("Esc", "quit"),
+            ],
+            Mode::Products { search: Some(_) } => &[
+                ("↑↓", "select"),
+                ("←→", "page"),
+                ("+", "add"),
+                ("-", "one less"),
+                ("Enter", "details"),
+                ("o", "open"),
+                ("/", "search"),
+                ("q", "quit"),
+            ],
+            Mode::Products { search: None } => {
+                &[("↑↓", "select"), ("←→", "page"), ("+", "add"), ("-", "one less"), ("Enter", "details"), ("o", "open"), ("q", "back")]
             }
-            Mode::Products { search: Some(_) } => {
-                "↑↓ select · ←→ page · + / a add to cart · - one less · Enter details · o open · Tab or / search · q quit"
-            }
-            Mode::Products { search: None } => "↑↓ select · ←→ page · + / a add to cart · - one less · Enter details · o open · q back",
-            Mode::Pick => "↑↓ select · ←→ page · Enter choose · d details · q skip",
-            Mode::Offers => "↑↓ select · ←→ page · Enter show products · a add first product · q quit",
-            Mode::Cart { .. } => "↑↓ select · ←→ page · + / - quantity · d remove · a add · Enter details · o open · r refresh · q quit",
+            Mode::Pick => &[("↑↓", "select"), ("←→", "page"), ("Enter", "choose"), ("d", "details"), ("q", "skip")],
+            Mode::Offers => &[("↑↓", "select"), ("←→", "page"), ("Enter", "products"), ("a", "add first product"), ("q", "quit")],
+            Mode::Cart { .. } => &[
+                ("↑↓", "select"),
+                ("+ -", "quantity"),
+                ("d", "remove"),
+                ("a", "add"),
+                ("Enter", "details"),
+                ("o", "open"),
+                ("r", "refresh"),
+                ("q", "quit"),
+            ],
         }
     }
 
-    /// Search view with an empty bar and no filter that lists products on its own.
+    /// Search view with nothing worth searching for yet: an empty bar and no filter that lists products
+    /// on its own, or a single letter.
     fn nothing_to_search(&self) -> bool {
         match &self.mode {
-            Mode::Products { search: Some((p, _)) } => p.query.trim().is_empty() && p.category.is_none() && !p.bonus,
+            Mode::Products { search: Some((p, _)) } => {
+                let n = p.query.trim().chars().count();
+                (n > 0 && n < MIN_QUERY) || (n == 0 && p.category.is_none() && !p.bonus)
+            }
             _ => false,
         }
+    }
+
+    fn too_short(&self) -> bool {
+        self.query.as_ref().is_some_and(|q| (1..MIN_QUERY).contains(&q.trim().chars().count()))
     }
 
     fn load(&mut self) -> bool {
@@ -233,7 +278,9 @@ impl List {
                 Mode::Cart { basket } => ui::cart_table(basket, &self.items, start),
             }
         };
-        let top = match &self.query {
+        let width = size().0;
+        let pos = format!("{} {}  ·  page {}/{}", self.pages.total, self.noun(), self.page + 1, self.pages.pages.max(1));
+        let (title, second) = match &self.query {
             Some(q) => {
                 let cursor = if !self.bar {
                     ""
@@ -242,16 +289,20 @@ impl List {
                 } else {
                     "_"
                 };
+                let text = if q.is_empty() && self.bar { c("type what you're looking for", DIM) } else { c(q, BOLD) };
+                let text = if q.is_empty() && self.bar { format!("{cursor}{text}") } else { format!("{text}{cursor}") };
                 let filters = if self.title.is_empty() { String::new() } else { c(format!("   {}", self.title), DIM) };
-                format!(" {} {}{cursor}{filters}", c("Search ›", if self.bar { BLUE } else { DIM }), c(q, BOLD))
+                (c("Search", BOLD), format!(" {} {text}{filters}", c("›", if self.bar { BLUE } else { DIM })))
             }
-            None => format!(" {}", c(&self.title, BOLD)),
+            None => (c(&self.title, BOLD), String::new()),
         };
-        let mut lines = vec![top, String::new()];
+        let top = ui::title_bar(&title, &c(pos, DIM), width);
+        let mut lines = vec![top, second];
         if self.items.is_empty() {
             let empty = match self.mode {
                 Mode::Cart { .. } => "Your cart is empty. Press a to add something.",
                 Mode::Offers => "No offers found.",
+                _ if self.too_short() => "Keep typing…",
                 _ if self.nothing_to_search() => "Type what you're looking for.",
                 _ if self.due.is_some() => "",
                 _ => "No products found.",
@@ -264,11 +315,8 @@ impl List {
             lines.push(if row == Some(self.sel) { ui::highlight(l) } else { l.to_string() });
         }
         lines.push(String::new());
-        let pos = format!("page {}/{} · {} {}", self.page + 1, self.pages.pages.max(1), self.pages.total, self.noun());
-        let room = size().0.saturating_sub(ui::width(&pos) + 5);
-        let msg = if ui::width(&self.msg) <= room { self.msg.clone() } else { ui::truncate(&ui::strip(&self.msg), room) };
-        lines.push(format!(" {}{}", c(pos, DIM), if msg.is_empty() { String::new() } else { format!("   {msg}") }));
-        lines.push(format!(" {}", c(self.help(), DIM)));
+        lines.push(format!(" {}", fit(&self.msg)));
+        lines.push(format!(" {}", ui::keys(self.help(), width.saturating_sub(2))));
         draw(&lines);
     }
 
@@ -444,7 +492,7 @@ impl List {
             }
             _ => return false,
         }
-        self.due = Some(Instant::now() + SEARCH_DELAY);
+        self.due = Some(search_at(Instant::now(), self.last_search));
         true
     }
 
@@ -461,6 +509,9 @@ impl List {
         self.mode = Mode::Products { search: Some((params, sort)) };
         self.page = 0;
         self.sel = 0;
+        if !self.nothing_to_search() {
+            self.last_search = Some(Instant::now());
+        }
         self.load();
     }
 
@@ -575,22 +626,29 @@ impl List {
     }
 }
 
-/// Full product details; any key goes back.
 /// Full product details. + / a adds one to the cart, - takes one out, o opens ah.nl, other keys go back.
+/// `p` may be a search result (fewer fields): then the full product is fetched first.
 pub fn show_product(p: &Value) {
     let id = api::id(p);
-    draw(&[String::new(), format!(" {}", c("Loading…", DIM))]);
-    let full = api::product(id).unwrap_or_else(|| p.clone());
+    let full = if p.get("summary").is_some() || p.get("taxonomies").is_some() {
+        p.clone() // already the full product (`ah product <id>` fetched it)
+    } else {
+        draw(&[ui::title_bar(&c("Product", BOLD), "", size().0), String::new(), format!(" {}", c("Loading…", DIM))]);
+        api::product(id).unwrap_or_else(|| p.clone())
+    };
     let panel: Vec<String> = ui::product_panel(&full).lines().map(|l| format!(" {l}")).collect();
     let orderable = api::orderable(&full);
     let mut msg = in_cart_note(id);
+    let title = c(api::title(&full), BOLD);
     loop {
-        let mut lines = vec![String::new()];
+        let width = size().0;
+        let mut lines = vec![ui::title_bar(&title, &c(format!("id {id}"), DIM), width), String::new()];
         lines.extend(panel.iter().cloned());
         lines.push(String::new());
         lines.push(format!(" {}", fit(&msg)));
-        let keys = if orderable { "+ / a add to cart · - one less · o open on ah.nl · any other key: back" } else { "o open on ah.nl · any other key: back" };
-        lines.push(format!(" {}", c(keys, DIM)));
+        let keys: &[(&str, &str)] =
+            if orderable { &[("+", "add to cart"), ("-", "one less"), ("o", "open on ah.nl"), ("any key", "back")] } else { &[("o", "open on ah.nl"), ("any key", "back")] };
+        lines.push(format!(" {}", ui::keys(keys, width.saturating_sub(2))));
         draw(&lines);
         let k = next_key();
         match k.code {
@@ -607,6 +665,40 @@ pub fn show_product(p: &Value) {
                 let _ = open::that_detached(api::web_url(id));
             }
             _ => return,
+        }
+    }
+}
+
+/// The Bonuskaart barcode, as large as the screen allows, until a key is pressed.
+pub fn show_card(digits: &[u8], note: &str) {
+    loop {
+        let (w, h) = size();
+        let mut lines = vec![ui::title_bar(&c("Bonuskaart", BOLD), &c(note, DIM), w)];
+        // room for the title, margins, the code's own white rows and the hints
+        let bar_rows = h.saturating_sub(9).clamp(3, 12);
+        match crate::barcode::render(digits, w.saturating_sub(4), bar_rows, ui::color_enabled()) {
+            Some(code) => {
+                let pad = " ".repeat(w.saturating_sub(code.first().map(|r| ui::width(r)).unwrap_or(0)) / 2);
+                let above = h.saturating_sub(code.len() + 5) / 2;
+                lines.extend(std::iter::repeat_n(String::new(), above.max(1)));
+                lines.extend(code.iter().map(|r| format!("{pad}{r}")));
+                lines.push(String::new());
+                let tip = "Hold the screen to the scanner · turn the brightness up if it won't read";
+                let tip = c(tip, DIM);
+                lines.push(format!("{}{tip}", " ".repeat(w.saturating_sub(ui::width(&tip)) / 2)));
+            }
+            None => {
+                lines.push(String::new());
+                lines.push(format!(" {}", c("Make the terminal at least 65 columns wide to show the barcode.", RED)));
+            }
+        }
+        while lines.len() + 1 < h {
+            lines.push(String::new());
+        }
+        lines.push(format!(" {}", ui::keys(&[("any key", "back")], w.saturating_sub(2))));
+        draw(&lines);
+        if next_key().code != KeyCode::Null {
+            return; // Null: resized, draw again
         }
     }
 }
@@ -689,4 +781,43 @@ pub fn cart_change(p: &Value, delta: i64) -> String {
 pub fn pick(title: &str, cands: Vec<Value>) -> Option<Value> {
     let Ok(_screen) = Screen::enter() else { return cands.into_iter().next() };
     List::new(title, Pages::list(cands, list_rows()), Mode::Pick).run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_typing_searches_at_most_once_a_second() {
+        let t0 = Instant::now();
+        assert_eq!(search_at(t0, None), t0 + SEARCH_DELAY, "first search: just the typing pause");
+        // a search went out at t0: the next one waits for both the typing pause and the gap
+        let k = t0 + Duration::from_millis(600);
+        assert_eq!(search_at(k, Some(t0)), k + SEARCH_DELAY, "the typing pause already ends after the gap");
+        let k = t0 + Duration::from_millis(100);
+        assert_eq!(search_at(k, Some(t0)), t0 + SEARCH_GAP, "too soon after the last search: wait for the gap");
+        let k = t0 + Duration::from_secs(5);
+        assert_eq!(search_at(k, Some(t0)), k + SEARCH_DELAY);
+    }
+
+    #[test]
+    fn simulated_slow_typing_sends_few_searches() {
+        // "hagelslag", one letter every 600 ms: slower than the typing pause, so without the gap every
+        // letter would search. Count what the timer lets out.
+        let t0 = Instant::now();
+        let key = |i: u32| t0 + Duration::from_millis(600) * i;
+        let mut last = None;
+        let mut due: Option<Instant> = None;
+        let mut sent = 0;
+        for i in 0..9u32 {
+            let typed = i as usize; // letters typed before this key
+            if due.is_some_and(|d| d <= key(i)) && typed >= MIN_QUERY {
+                sent += 1;
+                last = due;
+            }
+            due = Some(search_at(key(i), last));
+        }
+        sent += 1; // the last search, once typing stops
+        assert!(sent <= 5, "{sent} searches for 9 letters");
+    }
 }

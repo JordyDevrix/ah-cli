@@ -2,10 +2,12 @@
 //! endorsed or sponsored by Albert Heijn.
 
 mod api;
+mod barcode;
 mod commands;
 mod complete;
 mod login;
 mod shell;
+mod splash;
 mod tui;
 mod ui;
 
@@ -99,7 +101,17 @@ pub enum Cmd {
     /// Receives appie://login-exit?code=… from the browser
     #[command(hide = true)]
     LoginCallback { url: String },
-    /// Forget your login on this machine
+    /// Show your Bonuskaart as a barcode, to scan at the till
+    #[command(alias = "bonuskaart")]
+    Card {
+        /// Use this card number (13 digits, on the back of the card); it is remembered
+        #[arg(long, value_name = "NUMBER")]
+        number: Option<String>,
+        /// Forget the card number kept on this machine
+        #[arg(long)]
+        forget: bool,
+    },
+    /// Forget your login (and card number) on this machine
     Logout,
     /// Show who you're logged in as
     Whoami,
@@ -113,6 +125,9 @@ pub enum Cmd {
     },
     /// Interactive shell with completion and history (also: `ah` with no arguments)
     Shell,
+    /// Play the welcome animation
+    #[command(hide = true)]
+    Splash,
 }
 
 #[derive(Args, Clone)]
@@ -334,8 +349,13 @@ pub fn run(cli: Cli) -> CmdResult {
             Ok(())
         }
         Some(Cmd::Whoami) => login::whoami(),
+        Some(Cmd::Card { number, forget }) => c::card(number, forget),
         Some(Cmd::Completion { shell, install }) => complete::completion_cmd(shell, install),
         Some(Cmd::Shell) => shell::repl(),
+        Some(Cmd::Splash) => {
+            splash::play();
+            Ok(())
+        }
     }
 }
 
@@ -371,6 +391,7 @@ mod tests {
         assert!(matches!(parse(&["b"]).unwrap().cmd, Some(Cmd::Bonus(_))));
         assert!(matches!(parse(&["product", "1607", "--json"]).unwrap().cmd, Some(Cmd::Product { id: 1607, json: true, .. })));
         assert!(matches!(parse(&["logout"]).unwrap().cmd, Some(Cmd::Logout)));
+        assert!(matches!(parse(&["bonuskaart"]).unwrap().cmd, Some(Cmd::Card { number: None, forget: false })));
     }
 
     #[test]

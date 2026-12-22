@@ -162,6 +162,7 @@ pub fn exchange_code(code: &str) -> Result<()> {
 
 pub fn logout() {
     let _ = fs::remove_file(session_file());
+    forget_card();
 }
 
 pub fn extract_code(text: &str) -> Option<String> {
@@ -297,6 +298,7 @@ pub struct SearchParams {
     pub properties: Vec<&'static str>,
 }
 
+#[derive(Clone)]
 pub struct SearchPage {
     pub total: u64,
     pub total_pages: u64,
@@ -314,16 +316,63 @@ pub fn search(p: &SearchParams, page: u64, size: u64) -> Result<SearchPage> {
     if !p.properties.is_empty() {
         input["properties"] = json!(p.properties.join(","));
     }
+    let key = search_key(&input);
+    if let Some(hit) = search_cache().get(&key) {
+        return Ok(hit);
+    }
     let q = format!(
         "query($i: ProductSearchInput!) {{ productSearch(input: $i) {{ page {{ totalElements totalPages }} products {{ {PRODUCT_FIELDS} }} }} }}"
     );
     let d = gql(&q, json!({"i": input}))?;
     let r = &d["productSearch"];
-    Ok(SearchPage {
+    let page = SearchPage {
         total: r["page"]["totalElements"].as_u64().unwrap_or(0),
         total_pages: r["page"]["totalPages"].as_u64().unwrap_or(0),
         products: r["products"].as_array().cloned().unwrap_or_default(),
-    })
+    };
+    search_cache().put(key, page.clone());
+    Ok(page)
+}
+
+/// The cache key of a search: its input, with the query's case and spacing normalised.
+fn search_key(input: &Value) -> String {
+    let mut k = input.clone();
+    if let Some(q) = input["query"].as_str() {
+        k["query"] = json!(q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase());
+    }
+    k.to_string()
+}
+
+/// Recent search results in memory, so paging back, retyping a search or sorting again doesn't ask
+/// AH's servers again. Short-lived: prices and offers change.
+pub struct SearchCache {
+    entries: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, SearchPage)>>,
+}
+
+const SEARCH_TTL: Duration = Duration::from_secs(5 * 60);
+const SEARCH_CACHE_MAX: usize = 300;
+
+impl SearchCache {
+    fn get(&self, key: &str) -> Option<SearchPage> {
+        let map = self.entries.lock().ok()?;
+        map.get(key).filter(|(t, _)| t.elapsed() < SEARCH_TTL).map(|(_, p)| p.clone())
+    }
+
+    fn put(&self, key: String, page: SearchPage) {
+        let Ok(mut map) = self.entries.lock() else { return };
+        map.retain(|_, (t, _)| t.elapsed() < SEARCH_TTL);
+        if map.len() >= SEARCH_CACHE_MAX
+            && let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(key, (std::time::Instant::now(), page));
+    }
+}
+
+fn search_cache() -> &'static SearchCache {
+    static CACHE: std::sync::OnceLock<SearchCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| SearchCache { entries: Default::default() })
 }
 
 pub fn product(id: u64) -> Option<Value> {
@@ -427,6 +476,32 @@ pub fn member() -> Option<Value> {
     let d = gql("{ member { id emailAddress name { first last } } }", json!({})).ok()?;
     let m = d["member"].clone();
     (!m.is_null()).then_some(m)
+}
+
+// ------------------------------------------------------------------------- bonus card
+
+fn card_file() -> PathBuf {
+    config_dir().join("card.json")
+}
+
+/// The Bonuskaart number of the logged-in account (13 digits, EAN-13).
+pub fn bonus_card() -> Result<Option<String>> {
+    let d = gql_timeout("{ member { cards { bonus } } }", json!({}), 8.0)?;
+    Ok(d["member"]["cards"]["bonus"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// The card number kept on this machine, so the barcode also works without a connection.
+pub fn saved_card() -> Option<String> {
+    let v: Value = serde_json::from_str(&fs::read_to_string(card_file()).ok()?).ok()?;
+    v["bonus"].as_str().map(str::to_string)
+}
+
+pub fn save_card(number: &str) {
+    let _ = write_private(&card_file(), &json!({ "bonus": number }).to_string());
+}
+
+pub fn forget_card() {
+    let _ = fs::remove_file(card_file());
 }
 
 pub fn member_name(m: &Value) -> String {
@@ -602,6 +677,32 @@ mod tests {
         assert!(!orderable(&json!({"availability": {"isOrderable": false}})));
         // a label without a discount type is not a deal
         assert!(!is_deal(&json!({"priceV2": {"discount": {"description": "Feestfavoriet"}}})));
+    }
+
+    #[test]
+    fn search_keys_ignore_case_and_spacing() {
+        let a = search_key(&json!({"query": "  Hagelslag   Puur ", "page": 0, "size": 20}));
+        let b = search_key(&json!({"query": "hagelslag puur", "page": 0, "size": 20}));
+        assert_eq!(a, b);
+        assert_ne!(a, search_key(&json!({"query": "hagelslag puur", "page": 1, "size": 20})));
+        assert_ne!(a, search_key(&json!({"query": "hagelslag puur", "page": 0, "size": 20, "bonus": "ALL"})));
+    }
+
+    #[test]
+    fn search_cache_keeps_recent_results_and_is_bounded() {
+        let cache = SearchCache { entries: Default::default() };
+        let page = |n: u64| SearchPage { total: n, total_pages: 1, products: vec![] };
+        assert!(cache.get("a").is_none());
+        cache.put("a".into(), page(1));
+        assert_eq!(cache.get("a").map(|p| p.total), Some(1));
+        for i in 0..SEARCH_CACHE_MAX + 10 {
+            cache.put(format!("k{i}"), page(i as u64));
+        }
+        assert!(cache.entries.lock().unwrap().len() <= SEARCH_CACHE_MAX);
+        assert!(cache.get("a").is_none(), "the oldest entry made room");
+        // expired entries are not served
+        cache.entries.lock().unwrap().insert("old".into(), (std::time::Instant::now() - SEARCH_TTL, page(9)));
+        assert!(cache.get("old").is_none());
     }
 
     #[test]

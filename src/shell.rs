@@ -13,7 +13,7 @@ use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
 use crate::api;
 use crate::complete;
-use crate::ui::{self, BLUE, DIM, c};
+use crate::ui::{self, BLUE, DIM, GREEN, c};
 use crate::{Cli, CmdResult, run};
 
 pub fn interactive() -> bool {
@@ -216,10 +216,20 @@ impl Hinter for ShellHelper {
 
 impl Highlighter for ShellHelper {
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, prompt: &'p str, _default: bool) -> Cow<'b, str> {
-        Cow::Owned(match prompt.split_once(' ') {
-            Some((head, rest)) => format!("{} {}", c(head, BLUE), c(rest, DIM)),
-            None => prompt.to_string(),
-        })
+        // "ah ● cart 3 · € 12,40 › ": name, login dot, cart, arrow
+        Cow::Owned(
+            prompt
+                .split(' ')
+                .map(|w| match w {
+                    "ah" => c(w, BLUE),
+                    "●" => c(w, GREEN),
+                    "›" => c(w, BLUE),
+                    "" => String::new(),
+                    _ => c(w, DIM),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
@@ -233,82 +243,6 @@ impl Highlighter for ShellHelper {
 
 impl Validator for ShellHelper {}
 impl Helper for ShellHelper {}
-
-// ------------------------------------------------------------------------- banner
-
-const BANNER: &str = include_str!("../ascii-banner.txt");
-
-/// The shopping cart from ascii-banner.txt (original art, deliberately not AH's logo): blank rows and
-/// common indentation trimmed, coloured per character.
-fn logo_lines() -> Vec<String> {
-    let rows: Vec<&str> = BANNER.lines().map(str::trim_end).collect();
-    let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(0);
-    let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
-    let rows = &rows[first..last.max(first)];
-    let indent = rows.iter().filter(|r| !r.is_empty()).map(|r| r.len() - r.trim_start().len()).min().unwrap_or(0);
-    let width = rows.iter().map(|r| r.len().saturating_sub(indent)).max().unwrap_or(0);
-    rows.iter()
-        .map(|r| {
-            let r = format!("{:<width$}", r.get(indent..).unwrap_or(""));
-            // colour runs of the same character class: '+' is the blue cart, ';:' the basket's mesh
-            let mut out = String::new();
-            let mut run = String::new();
-            let mut style = "";
-            for ch in r.chars() {
-                let s = match ch {
-                    '+' => BLUE,
-                    ';' | ':' => "38;2;110;195;240",
-                    '.' => "38;2;190;230;250",
-                    _ => "",
-                };
-                if s != style && !run.is_empty() {
-                    out += &if style.is_empty() { std::mem::take(&mut run) } else { c(std::mem::take(&mut run), style) };
-                }
-                style = s;
-                run.push(ch);
-            }
-            out += &if style.is_empty() { run } else { c(run, style) };
-            out
-        })
-        .collect()
-}
-
-fn welcome() -> String {
-    let text = [
-        format!("{} {}", c("ah-cli", BLUE), c("· groceries in your terminal", ui::BOLD)),
-        c("Unofficial solo project: not made,", DIM),
-        c("maintained or sponsored by Albert Heijn", DIM),
-        String::new(),
-        format!("{}  search products", c(format!("{:<22}", "search hagelslag"), ui::BOLD)),
-        format!("{}  this week's offers", c(format!("{:<22}", "bonus"), ui::BOLD)),
-        format!("{}  add the best deal", c(format!("{:<22}", "cart add brood --bonus"), ui::BOLD)),
-        format!("{}  your cart", c(format!("{:<22}", "cart"), ui::BOLD)),
-        format!("{}  everything else", c(format!("{:<22}", "help"), ui::BOLD)),
-        String::new(),
-        c("Tab completes commands, --options and product names", DIM),
-        c("● logged in · ○ anonymous · exit or Ctrl-D to leave", DIM),
-    ];
-    let logo = logo_lines();
-    let logo_w = logo.first().map(|l| ui::width(l)).unwrap_or(0);
-    let text_w = text.iter().map(|t| ui::width(t)).max().unwrap_or(0);
-    let mut out = String::from("\n");
-    if logo_w + 4 + text_w <= ui::term_width() {
-        let top = logo.len().saturating_sub(text.len()) / 2;
-        let blank = " ".repeat(logo_w);
-        for i in 0..logo.len().max(top + text.len()) {
-            let l = logo.get(i).unwrap_or(&blank);
-            let t = i.checked_sub(top).and_then(|j| text.get(j)).map(String::as_str).unwrap_or("");
-            out += format!("  {l}  {t}").trim_end();
-            out.push('\n');
-        }
-    } else {
-        for l in logo.iter().chain(&[String::new()]).chain(text.iter()) {
-            out += &format!("  {l}\n");
-        }
-    }
-    out.push('\n');
-    out
-}
 
 // ------------------------------------------------------------------------- REPL
 
@@ -337,10 +271,10 @@ pub fn repl() -> CmdResult {
     let _ = std::fs::create_dir_all(api::cache_dir());
     let _ = ed.load_history(&history);
 
-    print!("{}", welcome());
+    crate::splash::play();
     let mut state = status();
     loop {
-        let line = match ed.readline(&format!("ah [{state}] › ")) {
+        let line = match ed.readline(&format!("ah {state} › ")) {
             Ok(l) => l,
             Err(rustyline::error::ReadlineError::Interrupted) => continue,
             Err(_) => break,
@@ -389,24 +323,5 @@ mod tests {
         assert_eq!(split_words(r#"search "volle melk" 'pinda kaas'"#), ["search", "volle melk", "pinda kaas"]);
         assert_eq!(split_words("say \"it's\""), ["say", "it's"]);
         assert!(split_words("   ").is_empty());
-    }
-
-    #[test]
-    fn banner_is_trimmed_and_rectangular() {
-        let logo = logo_lines();
-        assert!(logo.len() >= 5);
-        let w = ui::width(&logo[0]);
-        assert!(logo.iter().all(|l| ui::width(l) == w));
-        assert!(!logo.first().unwrap().trim().is_empty() && !logo.last().unwrap().trim().is_empty());
-        assert!(logo.iter().any(|l| l.starts_with(|c: char| !c.is_whitespace())), "common indent removed");
-    }
-
-    #[test]
-    fn welcome_says_it_is_unofficial() {
-        let w = ui::strip(&welcome());
-        assert!(w.contains("Unofficial solo project"));
-        assert!(w.contains("sponsored by Albert Heijn"));
-        assert!(w.contains("ah-cli"));
-        assert!(w.contains("exit or Ctrl-D"), "no text lines dropped");
     }
 }

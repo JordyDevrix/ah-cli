@@ -10,17 +10,22 @@ use serde_json::{Value, json};
 use crate::api::{self, SearchParams};
 use crate::shell::{interactive, prompt};
 use crate::ui::{self, BLUE, BOLD, DIM, GREEN, c};
-use crate::{BonusArgs, CmdResult, Exit, SearchArgs, Sort, complete, fail, tui};
+use crate::{BonusArgs, CmdResult, Exit, SearchArgs, Sort, barcode, complete, fail, tui};
 
 const SORT_LIMIT: u64 = 1000; // client-side sorting over at most this many results
 const SORT_CHUNK: u64 = 200; // the price subgraph fails on very large pages
+const SORT_PARALLEL: usize = 2; // requests in flight at once while fetching results to sort
 
 pub fn spinner(msg: &str) -> ProgressBar {
     if crate::tui::active() {
         return ProgressBar::hidden();
     }
     let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}").unwrap());
+    pb.set_style(
+        ProgressStyle::with_template("{spinner:.blue.bold} {msg:.dim}")
+            .unwrap()
+            .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"]),
+    );
     pb.set_message(msg.to_string());
     pb.enable_steady_tick(Duration::from_millis(80));
     pb
@@ -91,11 +96,16 @@ impl Pages {
                     };
                     let pages = first.total_pages.min(SORT_LIMIT / SORT_CHUNK);
                     let params: &SearchParams = params;
-                    let rest: Vec<api::Result<api::SearchPage>> = std::thread::scope(|s| {
-                        let handles: Vec<_> =
-                            (1..pages).map(|p| s.spawn(move || api::search(params, p, SORT_CHUNK))).collect();
-                        handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect()
-                    });
+                    // the other chunks, at most SORT_PARALLEL requests at a time
+                    let chunks: Vec<u64> = (1..pages).collect();
+                    let mut rest: Vec<api::Result<api::SearchPage>> = vec![];
+                    for batch in chunks.chunks(SORT_PARALLEL) {
+                        rest.extend(std::thread::scope(|s| {
+                            let handles: Vec<_> =
+                                batch.iter().map(|&p| s.spawn(move || api::search(params, p, SORT_CHUNK))).collect();
+                            handles.into_iter().map(|h| h.join().expect("search thread panicked")).collect::<Vec<_>>()
+                        }));
+                    }
                     pb.finish_and_clear();
                     let mut prods = first.products;
                     for r in rest {
@@ -135,6 +145,50 @@ fn full_screen<T>(f: impl FnOnce() -> T) -> Result<T, Exit> {
     let out = f();
     drop(screen);
     Ok(out)
+}
+
+// ------------------------------------------------------------------------- bonus card
+
+pub fn card(number: Option<String>, forget: bool) -> CmdResult {
+    if forget {
+        api::forget_card();
+        ui::success("Forgot the card number.");
+        return Ok(());
+    }
+    let (number, note) = match number {
+        Some(n) => {
+            let digits = barcode::parse_ean13(&n).map_err(|e| fail(&format!("That's not a card number: {e}")))?;
+            let n: String = digits.iter().map(|d| char::from(b'0' + d)).collect();
+            api::save_card(&n);
+            (n, "")
+        }
+        None => {
+            let online = if api::is_logged_in() { with_spinner("Loading your card…", api::bonus_card) } else { Ok(None) };
+            match (online, api::saved_card()) {
+                (Ok(Some(n)), _) => {
+                    api::save_card(&n);
+                    (n, "")
+                }
+                (Err(_), Some(n)) => (n, "offline: the number saved on this machine"),
+                (Ok(None), Some(n)) => (n, ""),
+                (Err(e), None) => return Err(fail(&format!("Couldn't load your card: {e}"))),
+                (Ok(None), None) => {
+                    return Err(fail(&format!(
+                        "No card number yet. Log in ({}) or give it once: {}",
+                        c("ah login", BOLD),
+                        c("ah card --number <13 digits>", BOLD)
+                    )));
+                }
+            }
+        }
+    };
+    let digits = barcode::parse_ean13(&number).map_err(|e| fail(&format!("The saved card number is invalid: {e} Run `ah card --forget`.")))?;
+    if !interactive() {
+        println!("{number}");
+        return Ok(());
+    }
+    full_screen(|| tui::show_card(&digits, note))?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------------- search / product

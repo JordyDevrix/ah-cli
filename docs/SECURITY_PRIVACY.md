@@ -1,0 +1,50 @@
+# Security and privacy
+
+## Logging in
+
+ah-cli uses the same login as the AH app: OAuth with AH's own login page.
+
+1. `ah login` opens `https://login.ah.nl/secure/oauth/authorize?client_id=appie&…` in the user's browser.
+2. The user logs in on AH's website. **ah-cli never sees the email address or password**, and it has no
+   prompt that asks for them.
+3. AH's site redirects to `appie://login-exit?code=…`. ah-cli registers itself as the handler for that link,
+   or the user pastes it, and so receives a one-time authorisation code.
+4. ah-cli exchanges the code for an access token and a refresh token at
+   `/mobile-auth/v1/auth/token`, as the app does.
+
+Without logging in, ah-cli uses an anonymous token. That gives search, offers and a temporary anonymous
+cart, but nothing from anyone's account.
+
+## What is stored, and where
+
+| What | Where | Protection |
+|---|---|---|
+| Access and refresh token | `~/.config/ah-cli/session.json` (macOS: `~/Library/Application Support/ah-cli`) | File mode 600, written atomically |
+| Bonuskaart number | `~/.config/ah-cli/card.json` | File mode 600, written atomically |
+| Anonymous token | `~/.cache/ah-cli/anonymous.json` | File mode 600 |
+| Shell history | `~/.cache/ah-cli/history` | The user's cache directory |
+| Category lists | `~/.cache/ah-cli/*.json` | Public data |
+
+`ah logout` deletes the login tokens and the card number. `ah card --forget` deletes only the card number.
+Nothing is stored anywhere else, and the repository contains no tokens, keys or personal data.
+
+## What leaves the machine
+
+Only HTTPS requests to Albert Heijn: `api.ah.nl` for data, plus the user's own browser visiting `login.ah.nl` and
+`www.ah.nl` when they log in or open a page.
+
+- **No telemetry, analytics or crash reporting.**
+- **No third-party services.** ah-cli has no server of its own, and no data goes to the author.
+- **TLS is always verified**, with rustls and the Mozilla root certificates (`webpki-roots`).
+- **Tokens are only sent to `api.ah.nl`,** in the `Authorization` header.
+
+## The Bonuskaart barcode
+
+`ah card` shows the user's own Bonuskaart number as an EAN-13 barcode, as the app does, so it can be scanned at
+the till. The number comes from the user's own account (`member { cards { bonus } }`) or is typed in by the user,
+and it is validated with the EAN-13 check digit. The barcode is only drawn in the user's terminal. It is never
+written to an image, uploaded or shared.
+
+## Reporting a problem
+
+Please report security problems by opening an issue in this repository, without including any secrets.

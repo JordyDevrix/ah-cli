@@ -28,7 +28,7 @@ fn help_shows_commands_and_disclaimer() {
     let o = ah(&["--help"]);
     assert!(o.status.success());
     let out = stdout(&o);
-    for cmd in ["search", "product", "bonus", "cart", "login", "completion"] {
+    for cmd in ["search", "product", "bonus", "cart", "card", "login", "completion"] {
         assert!(out.contains(cmd), "missing {cmd} in help");
     }
     assert!(out.contains("unofficial solo project"));
@@ -75,4 +75,17 @@ fn completion_script_is_generated() {
 fn whoami_without_login_does_not_crash() {
     let o = ah(&["whoami"]);
     assert!(o.status.code().is_some(), "terminated by a signal");
+}
+
+#[test]
+fn card_number_is_checked_saved_and_forgotten() {
+    let bad = ah(&["card", "--number", "4006381333932"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("check digit"));
+    let ok = ah(&["card", "--number", "4006 3813 3393 1"]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(stdout(&ok).trim(), "4006381333931", "piped: just the number");
+    assert_eq!(stdout(&ah(&["card"])).trim(), "4006381333931", "remembered");
+    assert!(ah(&["card", "--forget"]).status.success());
+    assert_eq!(ah(&["card"]).status.code(), Some(1), "forgotten");
 }

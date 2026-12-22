@@ -8,6 +8,10 @@ Uses the undocumented mobile API at `api.ah.nl`. Written in Rust (clap, ureq, ru
 > any way. Don't contact AH's customer service about it; open an issue here instead.
 > See [Disclaimer](#disclaimer).
 
+**Documentation:** [architecture](docs/ARCHITECTURE.md) · [use of the AH API](docs/API_USAGE.md) (endpoints,
+requests per action, caching and throttling) · [security and privacy](docs/SECURITY_PRIVACY.md) ·
+[design decisions](docs/DECISIONS.md). Start at [docs/](docs/README.md).
+
 ## Install
 
 ```sh
@@ -35,7 +39,10 @@ cargo test        # unit tests plus end-to-end tests of the binary; no network o
 ```
 
 `src/api.rs` HTTP/GraphQL client · `src/ui.rs` tables, panels, colours · `src/commands.rs` search, product,
-bonus, cart · `src/login.rs` · `src/complete.rs` shell completion · `src/shell.rs` REPL · `src/main.rs` CLI definition. The shell banner is `ascii-banner.txt`, compiled in with `include_str!`.
+bonus, cart, card · `src/tui.rs` full-screen views · `src/login.rs` · `src/complete.rs` shell completion ·
+`src/shell.rs` REPL · `src/splash.rs` welcome animation · `src/barcode.rs` EAN-13 · `src/main.rs` CLI definition.
+The shell banner is `ascii-banner.txt` (original art), compiled in with `include_str!`. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together.
 
 ## Usage
 
@@ -52,6 +59,9 @@ ah suggest hagel                    # search suggestions
 ah login                            # log in with your AH account (your own cart)
 ah whoami / ah logout
 
+ah card                             # your Bonuskaart as a barcode, to scan at the till (alias: bonuskaart)
+ah card --number <13 digits>       # without logging in: give the 13 digits on the back once
+
 ah cart                             # your cart, editable with the keyboard
 ah cart add brood --bonus           # picks the best match (with a discount)
 ah cart add 2x melk, kaas, hagelslag x3, 1607
@@ -66,7 +76,7 @@ ah help cart add                    # help for any command (or: ah cart add --he
 
 In a terminal, search results, offers, the cart, product pages and `--pick` open full-screen.
 
-`ah search` has a search bar at the top: just type, and the results update when you pause
+`ah search` has a search bar at the top: just type, and the results update when you pause (from 2 letters on, at most one search a second; results are kept in memory for 5 minutes, so paging back or retyping a search is instant and doesn't ask AH again)
 (`ah search` without a term starts with an empty bar). Filters such as `--bonus`, `--vegan` or `--sort`
 stay on while you type.
 
@@ -85,6 +95,16 @@ stay on while you type.
 The product page (Enter, or `ah product <id>`) takes + / a, − and o too, and shows how many are in your cart.
 
 Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the commands just print one page.
+
+`ah` (the interactive shell) opens with a short animation; any key skips it, `AH_NO_SPLASH=1` turns it off.
+
+### Bonuskaart barcode
+
+`ah card` shows your Bonuskaart as an EAN-13 barcode, black on white whatever your terminal's colours,
+as large as the window allows, so the scanner at the till can read it off your laptop or phone screen
+(a terminal of 117 columns or wider draws one character per bar, which reads best; turn the brightness up).
+When you're logged in the number comes from your account; it's also kept in `~/.config/ah-cli/card.json`
+(mode 600) so the barcode works offline. `ah card --forget` or `ah logout` removes it.
 
 Every listing command takes `--json`. Set `AH_NO_INTERACTIVE=1` to disable the interactive views, `NO_COLOR=1`
 to disable colours. Short aliases: `s` (search), `b` (bonus), `c` (cart), `c a` (cart add), `c ls`, `c rm`.
@@ -107,6 +127,8 @@ Without logging in, the cart commands use a temporary anonymous cart.
 
 ## How the API was mapped
 
+More detail, including how many requests each action makes, is in [docs/API_USAGE.md](docs/API_USAGE.md).
+
 GraphQL introspection is disabled at `https://api.ah.nl/graphql`, but validation errors still give away
 argument types, so the schema was mapped by probing it from the outside. The AH app was not decompiled,
 and no AH source code or internal documentation was used. What's used:
@@ -120,6 +142,7 @@ and no AH source code or internal documentation was used. What's used:
 | Cart | `basket { items summary }`, `basketItemsAdd(items: [{id, quantity}])` (adds), `basketItemsUpdate` (sets; 0 removes) |
 | Offers | `bonusSegments`, `bonusCategories` |
 | Account | `member { name { first last } emailAddress }` |
+| Bonuskaart | `member { cards { bonus } }` (13 digits, EAN-13) |
 | Suggestions / categories | REST `GET /mobile-services/product/search/v2/suggestions?query=`, facets of `…/search/v2` |
 
 The response is always gzipped. The price subgraph fails on very large pages, so sorted searches

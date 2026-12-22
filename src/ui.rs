@@ -22,6 +22,16 @@ pub const GREEN: &str = "1;32";
 pub const YELLOW: &str = "1;33";
 pub const RED: &str = "1;31";
 pub const UNDERLINE_BLUE: &str = "4;38;2;0;160;226";
+/// Softer blue for frames and rules.
+pub const BORDER: &str = "38;2;64;128;170";
+/// The app name as a pill in title bars.
+const PILL: &str = "1;38;2;255;255;255;48;2;0;140;205";
+/// A key in the help line, drawn as a key cap.
+const KEYCAP: &str = "1;38;2;225;235;245;48;2;48;66;84";
+/// Background of title bars.
+const BAR_BG: (u8, u8, u8) = (24, 34, 46);
+/// Background of the selected row.
+const SELECT_BG: (u8, u8, u8) = (34, 50, 66);
 
 pub fn color_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -267,7 +277,7 @@ pub fn panel(lines: &[String], title: Option<&str>) -> String {
         }
     }
     let inner = wrapped.iter().map(|l| width(l)).max().unwrap_or(0).max(title.map(|t| width(t) + 2).unwrap_or(0));
-    let b = |s: &str| c(s, BLUE);
+    let b = |s: &str| c(s, BORDER);
     let mut out = String::new();
     match title {
         Some(t) => {
@@ -284,14 +294,44 @@ pub fn panel(lines: &[String], title: Option<&str>) -> String {
     out
 }
 
-/// A line drawn as the selected row: a background colour across the full width, kept through the
-/// line's own colour resets.
-pub fn highlight(line: &str) -> String {
-    if !color_enabled() {
-        return format!(">{}", line.strip_prefix(' ').unwrap_or(line));
-    }
-    let bg = if truecolor() { "\x1b[48;2;38;52;66m" } else { "\x1b[48;5;236m" };
+/// A background colour across the full line, kept through the line's own colour resets.
+fn with_bg(line: &str, (r, g, b): (u8, u8, u8)) -> String {
+    let bg = if truecolor() { format!("\x1b[48;2;{r};{g};{b}m") } else { format!("\x1b[48;5;{}m", rgb_to_256(r, g, b)) };
     format!("{bg}{}\x1b[K\x1b[0m", line.replace("\x1b[0m", &format!("\x1b[0m{bg}")))
+}
+
+/// A line drawn as the selected row: an accent bar in front and a background across the full width.
+pub fn highlight(line: &str) -> String {
+    let rest = line.strip_prefix(' ').unwrap_or(line);
+    if !color_enabled() {
+        return format!(">{rest}");
+    }
+    with_bg(&format!("{}{rest}", c("▌", BLUE)), SELECT_BG)
+}
+
+/// The bar at the top of full-screen views: the app's name, where you are, and on the right `right`.
+pub fn title_bar(title: &str, right: &str, width: usize) -> String {
+    let left = if color_enabled() { format!("{} {}", c(" ah-cli ", PILL), title) } else { format!("ah-cli › {title}") };
+    let room = width.saturating_sub(self::width(&left) + 2);
+    let right = if self::width(right) <= room { right.to_string() } else { String::new() };
+    let gap = width.saturating_sub(self::width(&left) + self::width(&right) + 1);
+    let line = format!("{left}{}{right} ", " ".repeat(gap));
+    if color_enabled() { with_bg(&line, BAR_BG) } else { line }
+}
+
+/// Keys and what they do, as key caps, cut to fit `width`.
+pub fn keys(list: &[(&str, &str)], width: usize) -> String {
+    let mut out = String::new();
+    for (k, what) in list {
+        let item = if color_enabled() { format!("{} {}", c(format!(" {k} "), KEYCAP), c(what, DIM)) } else { format!("[{k}] {what}") };
+        let sep = if out.is_empty() { "" } else { "  " };
+        if self::width(&out) + sep.len() + self::width(&item) > width {
+            break;
+        }
+        out += sep;
+        out += &item;
+    }
+    out
 }
 
 // ------------------------------------------------------------------------- formatting
@@ -602,6 +642,18 @@ mod tests {
         // tests run with stdout captured, so colour is off
         assert_eq!(c("text", BLUE), "text");
         assert_eq!(highlight(" row"), ">row");
+    }
+
+    #[test]
+    fn bars_and_keys_fit_the_width() {
+        let bar = strip(&title_bar("Search", "120 results  ·  page 1/6", 60));
+        assert_eq!(UnicodeWidthStr::width(bar.as_str()), 60);
+        assert!(bar.starts_with("ah-cli › Search") && bar.trim_end().ends_with("page 1/6"));
+        // the right side goes first when there's no room
+        assert!(!strip(&title_bar("A long title here", "page 1/6", 24)).contains("page"));
+        let k = keys(&[("↑↓", "select"), ("Enter", "details"), ("q", "quit")], 30);
+        assert_eq!(k, "[↑↓] select  [Enter] details");
+        assert!(keys(&[("q", "quit")], 3).is_empty());
     }
 
     #[test]
