@@ -81,7 +81,7 @@ impl View {
 }
 
 /// The views on the number keys, with what they're for.
-const MENU: [(char, &str, &str); 9] = [
+const MENU: [(char, &str, &str); 10] = [
     ('1', "Search", "Find products and add them to your cart"),
     ('2', "Offers", "This week's bonus offers; m for your own"),
     ('3', "Cart", "Your cart: change quantities, check out on ah.nl"),
@@ -91,6 +91,8 @@ const MENU: [(char, &str, &str); 9] = [
     ('7', "Bought", "Products you bought before, to buy again"),
     ('8', "Recipes", "Allerhande recipes, and their ingredients"),
     ('9', "Stores", "Stores near you, with opening hours"),
+    // a letter, not a number: the number keys are all taken, and m works on the home screen only
+    ('m', "Map", "Every store on a map; zoom with + -, / to find a place"),
 ];
 
 fn menu_view(key: char) -> Option<View> {
@@ -105,6 +107,7 @@ fn menu_view(key: char) -> Option<View> {
         '7' => View::Bought,
         '8' => View::Recipes(String::new()),
         '9' => View::Stores(None),
+        'm' => View::Map(None, String::new()),
         _ => return None,
     })
 }
@@ -433,6 +436,7 @@ fn help() {
             ("7", "Bought before"),
             ("8", "Recipes"),
             ("9", "Stores"),
+            ("m", "Store map (on Home; :map anywhere)"),
             ("0", "Home"),
         ],
     );
@@ -661,7 +665,7 @@ fn home() -> Exit {
             "",
             body.clone(),
             &msg,
-            &[("↑↓", "select"), ("Enter", "open"), ("1–9", "jump"), (":", "command"), ("?", "help"), ("q", "quit")],
+            &[("↑↓", "select"), ("Enter", "open"), ("1–9 m", "jump"), (":", "command"), ("?", "help"), ("q", "quit")],
         );
         let k = tui::next_key();
         msg.clear();
@@ -681,6 +685,7 @@ fn home() -> Exit {
                 return Exit::Go(menu_view(MENU[sel].0).unwrap_or(View::Home));
             }
             KeyCode::Char('/') => return Exit::Go(View::Search(None)),
+            KeyCode::Char('m') => return Exit::Go(View::Map(None, String::new())),
             KeyCode::Esc | KeyCode::Char('q') => return Exit::Quit,
             _ => {}
         }
@@ -799,6 +804,8 @@ mod tests {
         assert_eq!(menu_view('3').map(|v| v.name()), Some("cart"));
         assert_eq!(menu_view('0').map(|v| v.name()), Some("home"));
         assert_eq!(menu_view('9').map(|v| v.name()), Some("stores"));
+        assert_eq!(menu_view('m').map(|v| v.name()), Some("map"));
+        assert!(MENU.iter().all(|(k, ..)| menu_view(*k).is_some()), "every menu entry opens a view");
         assert!(menu_view('x').is_none());
         assert!(MENU.iter().all(|(k, _, _)| menu_view(*k).is_some()));
     }

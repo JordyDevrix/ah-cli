@@ -123,6 +123,7 @@ the bottom.
 | Key | |
 |---|---|
 | 1 – 9 | Search, Offers, Cart, Categories, Bonuskaart, Account, Bought, Recipes, Stores (0: home) |
+| m | the store map (on the Home screen; `:map` from anywhere, `m` in the Stores list) |
 | : | a command, with Tab completion: `:search kaas`, `:add 2x melk, kaas`, `:product 1607`, `:offers koffie`, `:mine`, `:recipes lasagne`, `:stores 3584AA`, `:cart`, `:card`, `:q` |
 | / | search |
 | ? | all keys |
@@ -176,7 +177,7 @@ Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the comman
 
 ### Store map
 
-`ah map` (or `:map`, or `m` in the Stores list) shows all 1,100 AH stores on a map of the Netherlands, drawn
+`ah map` (or `m` on the Home screen, `:map`, or `m` in the Stores list) shows all 1,100 AH stores on a map of the Netherlands, drawn
 with braille characters, so it works in any terminal with a Unicode font:
 
 | Key / mouse | Does |
