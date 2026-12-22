@@ -4,6 +4,7 @@
 mod api;
 mod app;
 mod map;
+mod update;
 mod barcode;
 mod cache;
 mod commands;
@@ -178,6 +179,19 @@ pub enum Cmd {
     /// The full-screen app (same as `ah` with no arguments)
     #[command(visible_alias = "ui", hide = true)]
     Shell,
+    /// Update ah to the newest release (automatic updates are on unless turned off)
+    #[command(alias = "upgrade")]
+    Update {
+        /// Only say whether there is a newer release
+        #[arg(long, conflicts_with = "auto")]
+        check: bool,
+        /// Turn automatic updates on or off
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
+        auto: Option<String>,
+        /// The daily check and install, as ah starts it by itself (silent)
+        #[arg(long, hide = true, conflicts_with_all = ["check", "auto"])]
+        background: bool,
+    },
     /// Play the welcome animation
     #[command(hide = true)]
     Splash,
@@ -413,6 +427,7 @@ pub fn run(cli: Cli) -> CmdResult {
         Some(Cmd::Card { number, forget }) => c::card(number, forget),
         Some(Cmd::Completion { shell, install }) => complete::completion_cmd(shell, install),
         Some(Cmd::Shell) => app::run(app::View::Home),
+        Some(Cmd::Update { check, auto, background }) => update::command(check, auto.map(|a| a == "on"), background),
         Some(Cmd::Splash) => {
             splash::play();
             Ok(())
@@ -427,7 +442,22 @@ fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     clap_complete::CompleteEnv::with_factory(Cli::command).complete();
     let cli = Cli::parse();
-    if let Err(Exit(code)) = run(cli) {
+    // look for a new release now and then, in the background (not while updating, logging in or completing)
+    if !matches!(cli.cmd, Some(Cmd::Update { .. } | Cmd::LoginCallback { .. } | Cmd::Completion { .. })) {
+        update::background();
+    }
+    let background = matches!(cli.cmd, Some(Cmd::Update { background: true, .. }));
+    let result = run(cli);
+    if background {
+        return; // silent, whatever happened
+    }
+    // a plain command's update news goes to the terminal afterwards; the app shows it on its home screen
+    if std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(n) = update::notice()
+    {
+        eprintln!("{n}");
+    }
+    if let Err(Exit(code)) = result {
         std::process::exit(code);
     }
 }
@@ -457,6 +487,10 @@ mod tests {
         assert!(matches!(parse(&["recipes", "kip", "curry"]).unwrap().cmd, Some(Cmd::Recipe { .. })));
         assert!(matches!(parse(&["stores", "3584AA", "-n", "3"]).unwrap().cmd, Some(Cmd::Store { size: 3, .. })));
         assert!(matches!(parse(&["kaart", "den", "haag"]).unwrap().cmd, Some(Cmd::Map { place }) if place == ["den", "haag"]));
+        assert!(matches!(parse(&["upgrade", "--check"]).unwrap().cmd, Some(Cmd::Update { check: true, auto: None, background: false })));
+        assert!(matches!(parse(&["update", "--auto", "off"]).unwrap().cmd, Some(Cmd::Update { auto: Some(a), .. }) if a == "off"));
+        assert!(parse(&["update", "--auto", "maybe"]).is_err());
+        assert!(parse(&["update", "--check", "--auto", "on"]).is_err());
         match parse(&["bonus", "--mine"]).unwrap().cmd {
             Some(Cmd::Bonus(a)) => assert!(a.mine && !a.all),
             _ => panic!("expected bonus"),

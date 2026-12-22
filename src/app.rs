@@ -637,7 +637,7 @@ fn open(view: &View) -> Exit {
 /// The home view: the views as a menu.
 fn home() -> Exit {
     let mut sel = 0usize;
-    let mut msg = String::new();
+    let mut msg = crate::update::notice().unwrap_or_default();
     loop {
         let cart = api::remembered_summary().or_else(|| CART.lock().unwrap().clone());
         let mut body = vec![String::new()];

@@ -4,6 +4,36 @@ Each entry gives the choice, the reason, and the alternatives that were consider
 
 ---
 
+## 18. ah updates itself (December 2026)
+
+**Choice.** In a terminal, ah looks for a new release at most once a day and installs it unless the user turned
+that off. `ah update` does it on request. The daily work runs in a detached process (`ah update --background`, in
+its own process group). A thread would die with a quick command like `ah cart`, and Ctrl-C in the terminal would
+stop it halfway. The detached process runs silently and records what happened; the next run tells the user.
+
+**Why automatic.** The API is undocumented: when AH changes it, the old versions break. Users then need a fix
+quickly, and many won't follow the repository.
+
+**Safety.**
+- The download must match the release's SHA-256 checksum.
+- The new binary must run here and report the expected version before it replaces anything (this catches a
+  binary that doesn't fit the system's libraries).
+- The swap is one atomic rename in the binary's own folder, so ah is never half-replaced.
+- Development builds (inside a Cargo `target` folder) and platforms without a release binary are never
+  touched.
+- The check runs only in a terminal, never in scripts or pipes, so a scripted `ah … --json` stays predictable.
+- A failed check or install is retried after an hour, a successful check after a day. Temp files left by an
+  update that was cut short (the machine turned off) are removed the next time.
+
+**Privacy.** The check goes only to the project's own release server, named by `repository` in Cargo.toml.
+That way a fork updates from itself. It sends no account or usage data (see
+[Security and privacy](SECURITY_PRIVACY.md)). `AH_NO_UPDATE=1` turns it off entirely.
+
+**Still open.** Signed releases (minisign or similar), so that even a compromised release server couldn't push
+a binary; and release binaries for macOS and Linux on ARM.
+
+---
+
 ## 17. A store map drawn in braille, with the mouse (December 2026)
 
 **Choice.** `ah map` draws all AH stores on a map of the Netherlands in braille characters (2 × 4 dots per

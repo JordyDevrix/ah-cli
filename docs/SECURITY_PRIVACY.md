@@ -25,6 +25,8 @@ cart, but nothing from anyone's account.
 | Anonymous token | `~/.cache/ah-cli/anonymous.json` | File mode 600 |
 | Shell history (older versions only; no longer written) | `~/.cache/ah-cli/history` | The user's cache directory |
 | Category lists | `~/.cache/ah-cli/*.json` | Public data |
+| Update setting (only if changed with `ah update --auto`) | `~/.config/ah-cli/update.json` | File mode 600 |
+| When ah last looked for an update, what it found and installed | `~/.cache/ah-cli/update.json` | File mode 600; no personal data |
 | Cached answers: searches, products, offers, suggestions | `~/.cache/ah-cli/api/` | File mode 600. Offers can be personal when logged in (your personal offer is part of the offer list), so the cache is cleared at login and logout. The cart, account data, your purchase history and the products-you-buy-on-offer list are never cached on disk. |
 
 `ah logout` deletes the login tokens, the card number and the cached answers. `ah card --forget` deletes only the card number.
@@ -32,11 +34,27 @@ Nothing is stored anywhere else, and the repository contains no tokens, keys or 
 
 ## What leaves the machine
 
-Only HTTPS requests to Albert Heijn: `api.ah.nl` for data, plus the user's own browser visiting `login.ah.nl` and
+HTTPS requests to Albert Heijn: `api.ah.nl` for data, plus the user's own browser visiting `login.ah.nl` and
 `www.ah.nl` when they log in or open a page.
 
+The one exception is the update check: at most once a day, and only when ah runs in a terminal, it asks the
+project's own Forgejo (`git.clovercloud.cc`, the `repository` in `Cargo.toml`) for the latest release. That request
+carries nothing but `User-Agent: ah-cli/<version> (updater)`: no account, token, card number or search. When a
+newer version is installed, it downloads the release binary and its checksum from the same server. Turn installs
+off with `ah update --auto off`, or skip the check entirely with `AH_NO_UPDATE=1`.
+
+**How updates are protected.**
+- They come only over verified TLS, from the repository the binary was built from.
+- The download must match the SHA-256 published with the release.
+- The new binary must start and report the release's version.
+- Only then does it replace the old one, with an atomic rename. Until then, nothing changes.
+
+The checksum protects against broken or tampered downloads, not against a compromised release server. Signed
+releases would close that gap; they are on the list for later.
+
 - **No telemetry, analytics or crash reporting.**
-- **No third-party services.** ah-cli has no server of its own, and no data goes to the author.
+- **No third-party services.** No data goes to the author: the update check above asks the project's release page
+  for its newest version, and sends nothing about the user.
 - **TLS is always verified**, with rustls and the Mozilla root certificates (`webpki-roots`).
 - **Tokens are only sent to `api.ah.nl`,** in the `Authorization` header.
 

@@ -31,6 +31,24 @@ It ends by starting a fresh shell, so `ah` works right away.
 
 On macOS, settings live in `~/Library/Application Support/ah-cli` and caches in `~/Library/Caches/ah-cli`.
 
+### Updates
+
+ah keeps itself up to date. When you use it in a terminal, it looks for a new release at most once a day, in
+a separate background process, so no command waits for it. On Linux x86-64 it installs the new version by itself and says
+so the next time you start it. Elsewhere, and when automatic updates are off, it tells you a new version is
+there.
+
+```sh
+ah update              # install the newest release now
+ah update --check      # only say whether there's a newer one
+ah update --auto off   # no automatic installs (`on` to turn them back on); AH_NO_UPDATE=1 skips the check
+```
+
+A new version is only installed if its SHA-256 matches the checksum published with the release, and if it
+starts and reports the expected version. Only then does it replace the old file, in one step, so a failed
+update leaves the old `ah` untouched. Builds from a source checkout (`target/…`) are left to cargo: rerun
+`./install.sh` after a `git pull`.
+
 ## Development
 
 ```sh

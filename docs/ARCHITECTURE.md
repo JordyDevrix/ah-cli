@@ -30,6 +30,7 @@ renders in the terminal, and keeps a few small files in the user's own config an
 | `api.rs` | Everything that touches the network: one shared HTTPS connection, tokens and their refresh, GraphQL and REST calls, the remembered cart, the bonus card number, and small helpers that read product fields. No other module builds a request. |
 | `cache.rs` | Caching of AH's answers in memory and on disk, with a lifetime per kind of data and expiry at the start of each bonus week; older data as a stand-in when AH can't be reached; the request log. |
 | `commands.rs` | One function per command (`search`, `product`, `bonus`, `cart …`, `card`, …). Decides between the app and plain output, matches free text to products for `cart add`, and pages through results. |
+| `update.rs` | Updates: finds the latest release on the project's Forgejo, checks the binary's SHA-256, tries it out (`--version`), then swaps it in with an atomic rename. In terminals, a detached `ah update --background` process does this once a day; `ah update` does it at once. |
 | `map.rs` | The store map: projection, braille drawing with clipped lines, markers and labels that don't overlap, search over towns, streets and stores, keys and mouse. The coast and borders are in `map_outline.txt` (Natural Earth, public domain, simplified to about 1,000 points). |
 | `app.rs` | The full-screen app (`ah` with no arguments, or `ah search …` and friends in a terminal): the views and how to switch between them (1–9, Esc, q), the header, breadcrumbs, the `:` command line and the help screen. |
 | `tui.rs` | The views themselves: product lists, offers, categories, the cart, the product picker, the product page and the Bonuskaart, and the frame they are drawn in. Every view returns how it was left (`Exit`: back, quit, or another view), so `app.rs` decides where to go next. Owns raw mode and the alternate screen, restored on drop (also when panicking). |
@@ -93,6 +94,8 @@ ah-cli writes only to the user's own directories. On Linux these are `~/.config/
 | config `session.json` | Login tokens (access, refresh, expiry). Mode 600. | Until `ah logout`. |
 | config `card.json` | The Bonuskaart number, so the barcode works offline. Mode 600. | Until `ah card --forget` or `ah logout`. |
 | config `store.json` | The postal code last used for stores. Mode 600. | Until `ah store --forget`. |
+| config `update.json` | `{"auto": false}` when automatic updates are turned off. | Until `ah update --auto on`. |
+| cache `update.json` | When ah last looked for an update, the newest version, what it installed, and whether it told the user. | Overwritten at each check. |
 | cache `anonymous.json` | An anonymous token for use without logging in. Mode 600. | Reused until shortly before it expires. |
 | cache `api/*.json` | Cached answers: searches, product details, offers, facets, suggestions, recipes, stores. Mode 600. | Hours to 7 days by kind, see [caching](API_USAGE.md#caching); files older than a week are deleted; cleared at login and logout. |
 | cache `cooldown` | The time until which nothing is sent, after AH answered `429`. | Until that time. |
