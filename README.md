@@ -5,7 +5,7 @@ Uses the undocumented mobile API at `api.ah.nl`. Written in Rust (clap, ureq, cr
 
 > **Not affiliated with Albert Heijn.** ah-cli is a solo hobby project. It is not made, maintained,
 > endorsed or sponsored by Albert Heijn, and it is not related to Albert Heijn B.V. or Ahold Delhaize in
-> any way. Don't contact AH's customer service about it; open an issue here instead.
+> any way. Don't contact AH's customer service about it; open an issue at the source repository instead: [git.clovercloud.cc](https://git.clovercloud.cc/JordyDevrix/ah-cli).
 > See [Disclaimer](#disclaimer).
 
 **Documentation:** [architecture](docs/ARCHITECTURE.md) · [use of the AH API](docs/API_USAGE.md) (endpoints,
