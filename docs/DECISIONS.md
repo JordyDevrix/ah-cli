@@ -51,6 +51,22 @@ because AH has no call to look up a postal code's location. "Today" and "open no
 dates in the answer, not from AH's own today marker, so a cached answer from yesterday still shows the right
 hours.
 
+**Roads, water and places (added later the same month).** The map is easier to follow with roads, rivers and
+place names, so these come from OpenStreetMap:
+- motorways, trunk and primary roads, rivers, shipping canals and lakes;
+- every city, town and village.
+
+`scripts/osm-map.py` fetches them once from the Overpass API and simplifies the lines to 10–20 m. It writes them
+delta-encoded and gzipped (about 350 KB) into the binary.
+
+Natural Earth was considered and rejected: it is public domain, but at this scale it has only the big rivers and
+a rough motorway network. OpenStreetMap's ODbL asks for attribution, so the map always shows "© OpenStreetMap
+contributors". The data file is a derived database under the ODbL, which is noted in NOTICE and in the file
+itself. Using the map still sends nothing anywhere: no tiles, no requests to OpenStreetMap.
+
+Detail grows with zoom: motorways and lakes always, rivers from the first zoom step, N-roads, canals and main
+roads further in. Water is a darker blue than the supermarkets, so the stores stay visible.
+
 **Mouse.** Mouse reporting is switched on only while the map is shown, and switched off when leaving it, also
 on a crash, so the terminal's own selection and scrolling work everywhere else.
 

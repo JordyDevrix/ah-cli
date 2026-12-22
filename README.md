@@ -177,14 +177,16 @@ Pages fill the terminal's height. Piped or with `AH_NO_INTERACTIVE=1` the comman
 
 ### Store map
 
-`ah map` (or `m` on the Home screen, `:map`, or `m` in the Stores list) shows all 1,100 AH stores on a map of the Netherlands, drawn
-with braille characters, so it works in any terminal with a Unicode font:
+`ah map` (or `m` on the Home screen, `:map`, or `m` in the Stores list) shows all 1,100 AH stores on a map of the
+Netherlands, with motorways, N-roads and main roads, rivers, canals and lakes, and the names of cities, towns and
+villages. More detail appears as you zoom in, and road numbers look like their signs (A2 on red, N201 on yellow).
+It's drawn with braille characters, so it works in any terminal with a Unicode font:
 
 | Key / mouse | Does |
 |---|---|
 | `+` `-`, mouse wheel | zoom (the wheel zooms where the pointer is) |
 | arrow keys, `hjkl`, drag | move the map |
-| `/` | find a town, street, postal code or store; Enter or a click jumps there |
+| `/` | find a city, town, village, street, postal code or store; Enter or a click jumps there (for a village without an AH, to the nearest one) |
 | click, `Tab` / `Shift-Tab` | select a store; the status line shows its address and today's hours |
 | `Enter`, click again | the store's address and opening hours |
 | `f` / `o` | only supermarkets, AH to go or AH XL / only the stores open now |
@@ -192,8 +194,11 @@ with braille characters, so it works in any terminal with a Unicode font:
 
 Supermarkets are blue, AH to go green, AH XL orange. Zoomed in, stores get their names. The whole store list is
 fetched in one request and kept for a day, so moving around the map sends nothing to AH. A full postal code
-(`3584AA`) asks AH for the nearest store; everything else is found in that list. The coast and borders are
-Natural Earth's public-domain map data.
+(`3584AA`) asks AH for the nearest store; everything else is found in that list or in the built-in map data.
+
+Map data: roads, water and places © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under
+the ODbL; coast and borders from Natural Earth (public domain). The map data is built into ah (about 350 KB) by
+`scripts/osm-map.py`, so using the map sends nothing to OpenStreetMap.
 
 Not available: activating personal offers (no documented call; AH assigns them to your card itself) and stock or
 shelf location per store (not found in the API).

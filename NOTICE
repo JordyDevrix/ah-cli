@@ -51,4 +51,11 @@ Map data
 --------
 The coast and borders in the store map (src/map_outline.txt) are simplified from Natural Earth's
 1:10m "admin 0 countries (lakes)" data, which is in the public domain (naturalearthdata.com).
+
+The roads, water and place names in the store map (src/map_osm.txt.gz) are
+© OpenStreetMap contributors, https://www.openstreetmap.org/copyright, and are available under the
+Open Database License (ODbL 1.0), https://opendatacommons.org/licenses/odbl/1-0/. That file is a
+derived database under the ODbL, not under the AGPL; scripts/osm-map.py rebuilds it from OpenStreetMap.
+The map shows "© OpenStreetMap contributors" whenever it is on screen.
+
 The store locations are not part of ah-cli: they are fetched from AH's API when the map is opened.

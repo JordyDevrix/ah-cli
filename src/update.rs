@@ -376,6 +376,24 @@ fn notice_for(s: &Value, running: Version, auto: bool) -> Option<Notice> {
     (latest > running && (!auto || failed)).then_some(Notice::Available { version: latest, auto })
 }
 
+/// The version for the corner of every screen: "v0.5.1", with news when there is some: "v0.5.1 · v0.6.0
+/// installed, restart ah", or "v0.5.1 · v0.6.0 available".
+pub fn label() -> String {
+    label_for(&state(), current(), auto_enabled())
+}
+
+fn label_for(s: &Value, running: Version, auto: bool) -> String {
+    let here = c(format!("v{running}"), DIM);
+    let installed = s["installed"].as_str().and_then(Version::parse).filter(|v| *v > running);
+    let latest = s["latest"].as_str().and_then(Version::parse).filter(|v| *v > running);
+    match (installed, latest) {
+        (Some(v), _) => format!("{here} {} {}", c("·", DIM), c(format!("v{v} installed, restart ah"), ui::GREEN)),
+        // with automatic updates on, it's on its way; say so only when it isn't
+        (None, Some(v)) if !auto || s["error"].is_string() => format!("{here} {} {}", c("·", DIM), c(format!("v{v} available: ah update"), ui::BLUE)),
+        _ => here,
+    }
+}
+
 // ------------------------------------------------------------------------- ah update
 
 /// `ah update`: install the newest release now; `--check`: only say whether there is one; `--auto on|off`.
@@ -533,6 +551,18 @@ mod tests {
         assert_eq!(notice_for(&failed, v("0.5.0"), true), Some(Notice::Available { version: v("0.6.0"), auto: true }));
         assert_eq!(notice_for(&json!({"latest": "0.5.0"}), v("0.5.0"), false), None, "up to date");
         assert!(strip_text(Notice::Available { version: v("0.6.0"), auto: false }.text("")).contains("ah update"));
+    }
+
+    #[test]
+    fn the_corner_shows_the_version_and_news() {
+        let v = |s| Version::parse(s).unwrap();
+        let label = |s: Value, auto| ui::strip(&label_for(&s, v("0.5.1"), auto));
+        assert_eq!(label(json!({}), true), "v0.5.1");
+        assert_eq!(label(json!({"latest": "0.5.1", "installed": "0.5.1"}), true), "v0.5.1", "up to date");
+        assert_eq!(label(json!({"latest": "0.6.0", "installed": "0.6.0"}), true), "v0.5.1 · v0.6.0 installed, restart ah");
+        assert_eq!(label(json!({"latest": "0.6.0"}), false), "v0.5.1 · v0.6.0 available: ah update");
+        assert_eq!(label(json!({"latest": "0.6.0"}), true), "v0.5.1", "being installed by itself");
+        assert_eq!(label(json!({"latest": "0.6.0", "error": "disk full"}), true), "v0.5.1 · v0.6.0 available: ah update");
     }
 
     fn strip_text(s: String) -> String {

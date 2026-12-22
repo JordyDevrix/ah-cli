@@ -5,8 +5,10 @@
 //! code or store and Enter jumps to it, Tab goes from store to store, and Enter (or a second click on a store)
 //! shows its address and opening hours.
 //!
-//! The coast and borders come from Natural Earth (public domain), simplified, in `map_outline.txt`. The stores
-//! come from one cached request ([`api::all_stores`]): moving around the map sends nothing.
+//! The coast and borders come from Natural Earth (public domain), simplified, in `map_outline.txt`. Roads, water
+//! and place names come from OpenStreetMap (© OpenStreetMap contributors, ODbL), in `map_osm.txt.gz`, made by
+//! `scripts/osm-map.py`. The stores come from one cached request ([`api::all_stores`]): moving around the map
+//! sends nothing.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -24,6 +26,9 @@ use crate::tui::{self, Exit};
 use crate::ui::{self, BOLD, DIM, RED, c};
 
 const OUTLINE: &str = include_str!("map_outline.txt");
+const OSM: &[u8] = include_bytes!("map_osm.txt.gz");
+/// Shown on the map, as the OpenStreetMap license asks.
+pub const OSM_CREDIT: &str = "© OpenStreetMap contributors";
 
 /// The latitude the map is drawn true to: east-west distances shrink with the cosine of the latitude.
 const LAT_REF: f64 = 52.2;
@@ -69,6 +74,143 @@ fn outline() -> Vec<Line> {
             Line { home, points }
         })
         .collect()
+}
+
+// ------------------------------------------------------------------------- OpenStreetMap
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Feat {
+    Motorway,
+    Trunk,
+    Primary,
+    River,
+    Canal,
+    Lake,
+}
+
+impl Feat {
+    /// Shown from this zoom on (dots per degree; the whole country is about 45).
+    fn min_scale(self) -> f64 {
+        match self {
+            Feat::Motorway | Feat::Lake => 0.0,
+            // the whole country would drown in rivers: they come in with the first zoom step
+            Feat::River => 70.0,
+            Feat::Trunk => 90.0,
+            Feat::Canal => 150.0,
+            Feat::Primary => 280.0,
+        }
+    }
+
+    /// Drawing order: what's higher wins a character's colour.
+    fn layer(self) -> u8 {
+        match self {
+            Feat::Lake | Feat::River | Feat::Canal => 2,
+            Feat::Primary => 3,
+            Feat::Trunk => 4,
+            Feat::Motorway => 5,
+        }
+    }
+
+    fn color(self) -> &'static str {
+        match self {
+            Feat::Lake | Feat::River | Feat::Canal => WATER_COLOR,
+            Feat::Primary => "38;2;125;118;92",
+            Feat::Trunk => "38;2;175;130;85",
+            Feat::Motorway => "38;2;200;95;85",
+        }
+    }
+
+    fn is_road(self) -> bool {
+        matches!(self, Feat::Motorway | Feat::Trunk | Feat::Primary)
+    }
+}
+
+/// west, south, east, north, in degrees.
+type Bounds = (f64, f64, f64, f64);
+
+struct Feature {
+    feat: Feat,
+    /// A road's number (A2, N201) or a river's, canal's or lake's name.
+    label: String,
+    /// (longitude, latitude)
+    points: Vec<(f64, f64)>,
+    bbox: Bounds,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlaceKind {
+    City,
+    Town,
+    Village,
+}
+
+struct Place {
+    name: String,
+    kind: PlaceKind,
+    lat: f64,
+    lon: f64,
+}
+
+/// The roads, water and places built into ah (see `scripts/osm-map.py` for the format).
+fn osm() -> (Vec<Feature>, Vec<Place>) {
+    let mut text = String::new();
+    let _ = std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(OSM), &mut text);
+    parse_osm(&text)
+}
+
+fn parse_osm(text: &str) -> (Vec<Feature>, Vec<Place>) {
+    let (mut features, mut places) = (vec![], vec![]);
+    let pair = |p: &str| -> Option<(i64, i64)> {
+        let (x, y) = p.split_once(',')?;
+        Some((x.parse().ok()?, y.parse().ok()?))
+    };
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let mut f = line.splitn(4, '\t');
+        let (Some(kind), Some(class), Some(label), Some(coords)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+        if kind == "P" {
+            let Some((x, y)) = pair(coords) else { continue };
+            let kind = match class {
+                "c" => PlaceKind::City,
+                "t" => PlaceKind::Town,
+                _ => PlaceKind::Village,
+            };
+            places.push(Place { name: label.to_string(), kind, lat: y as f64 / 1e5, lon: x as f64 / 1e5 });
+            continue;
+        }
+        let feat = match (kind, class) {
+            ("R", "m") => Feat::Motorway,
+            ("R", "t") => Feat::Trunk,
+            ("R", _) => Feat::Primary,
+            ("W", "r") => Feat::River,
+            ("W", "c") => Feat::Canal,
+            _ => Feat::Lake,
+        };
+        // the first point whole, every next one relative to the one before
+        let (mut x, mut y) = (0i64, 0i64);
+        let mut points = vec![];
+        for (i, p) in coords.split(' ').filter_map(pair).enumerate() {
+            if i == 0 {
+                (x, y) = p;
+            } else {
+                x += p.0;
+                y += p.1;
+            }
+            points.push((x as f64 / 1e5, y as f64 / 1e5));
+        }
+        if points.len() < 2 {
+            continue;
+        }
+        let bbox = points.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, &(x, y)| (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)));
+        features.push(Feature { feat, label: label.to_string(), points, bbox });
+    }
+    (features, places)
+}
+
+/// Metres between two points (flat earth: fine within the country).
+fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = (a.1 - b.1) * k() * METERS_PER_DEGREE;
+    let dy = (a.0 - b.0) * METERS_PER_DEGREE;
+    (dx * dx + dy * dy).sqrt()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -218,6 +360,15 @@ const BORDER_COLOR: &str = "38;2;70;90;110";
 const COAST_COLOR: &str = "38;2;120;150;175";
 const SELECTED: &str = "1;38;2;255;230;80";
 const TOWN_COLOR: &str = "38;2;200;205;215";
+const CITY_COLOR: &str = "1;38;2;225;230;240";
+const VILLAGE_COLOR: &str = "38;2;150;155;165";
+/// Darker and greyer than the supermarket blue, so stores stand out from the water.
+const WATER_COLOR: &str = "38;2;45;85;120";
+const WATER_LABEL: &str = "3;38;2;110;160;210";
+/// Road numbers like the signs: A-roads white on red, N-roads black on yellow.
+const MOTORWAY_SIGN: &str = "1;97;48;2;175;45;40";
+const N_ROAD_SIGN: &str = "1;30;48;2;235;195;60";
+const CREDIT_COLOR: &str = "38;2;125;130;140";
 
 /// A grid of characters, each with braille dots and a colour, and characters drawn over them (markers, labels).
 struct Canvas {
@@ -360,13 +511,15 @@ fn clip(a: (f64, f64), b: (f64, f64), w: f64, h: f64) -> Option<((f64, f64), (f6
 enum Hit {
     /// A town: its name and the box around its stores.
     Town { name: String, count: usize, south: f64, north: f64, west: f64, east: f64 },
+    /// A city, town or village from OpenStreetMap that has no AH of its own.
+    Place(usize),
     Store(usize),
     /// A full postal code: the nearest store, asked of AH.
     PostalCode(String),
 }
 
 /// What a search finds, best first: towns, then stores, by how well they match.
-fn find(stores: &[Store], query: &str, limit: usize) -> Vec<Hit> {
+fn find(stores: &[Store], places: &[Place], query: &str, limit: usize) -> Vec<Hit> {
     let q = normalize(query);
     if q.is_empty() {
         return vec![];
@@ -411,6 +564,17 @@ fn find(stores: &[Store], query: &str, limit: usize) -> Vec<Hit> {
             ));
         }
     }
+    // places without a store of their own; a place that has stores is already a town above
+    let with_stores: std::collections::HashSet<String> = towns.keys().map(|t| normalize(t)).collect();
+    for (i, p) in places.iter().enumerate() {
+        let name = normalize(&p.name);
+        if with_stores.contains(&name) {
+            continue;
+        }
+        if let Some(r) = rank(&name) {
+            hits.push((r, name, Hit::Place(i)));
+        }
+    }
     for (i, s) in stores.iter().enumerate() {
         let name = normalize(s.value["name"].as_str().unwrap_or(""));
         // a store ranks after the town of the same name: "utrecht" first jumps to Utrecht, then its stores
@@ -422,8 +586,23 @@ fn find(stores: &[Store], query: &str, limit: usize) -> Vec<Hit> {
     hits.into_iter().take(limit).map(|(_, _, h)| h).collect()
 }
 
-fn hit_label(stores: &[Store], hit: &Hit) -> String {
+/// The store nearest to a point, and how far it is.
+fn nearest_store(stores: &[Store], lat: f64, lon: f64) -> Option<(usize, f64)> {
+    stores.iter().enumerate().map(|(i, s)| (i, meters((lat, lon), (s.lat, s.lon)))).min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+fn hit_label(stores: &[Store], places: &[Place], hit: &Hit) -> String {
     match hit {
+        Hit::Place(i) => {
+            let p = &places[*i];
+            let kind = match p.kind {
+                PlaceKind::City => "city",
+                PlaceKind::Town => "town",
+                PlaceKind::Village => "village",
+            };
+            let near = nearest_store(stores, p.lat, p.lon).map(|(_, m)| format!(" · nearest AH {}", ui::distance(Some(m as u64)))).unwrap_or_default();
+            format!("{}  {}", c(&p.name, BOLD), c(format!("{kind}{near}"), DIM))
+        }
         Hit::Town { name, count, .. } => {
             format!("{}  {}", c(name, BOLD), c(if *count == 1 { "town · 1 store".into() } else { format!("town · {count} stores") }, DIM))
         }
@@ -460,33 +639,11 @@ struct Drag {
     moved: bool,
 }
 
-/// A town on the map: where its stores are on average, and how many there are.
-struct Town {
-    name: String,
-    lat: f64,
-    lon: f64,
-    count: usize,
-}
-
-/// Towns with their stores' average location, most stores first (they get their label first).
-fn towns_of(stores: &[Store]) -> Vec<Town> {
-    let mut by: BTreeMap<&str, (f64, f64, usize)> = BTreeMap::new();
-    for s in stores {
-        let e = by.entry(&s.city).or_default();
-        e.0 += s.lat;
-        e.1 += s.lon;
-        e.2 += 1;
-    }
-    let mut towns: Vec<Town> =
-        by.into_iter().map(|(name, (lat, lon, n))| Town { name: name.to_string(), lat: lat / n as f64, lon: lon / n as f64, count: n }).collect();
-    towns.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-    towns
-}
-
 struct MapView {
     stores: Vec<Store>,
-    towns: Vec<Town>,
     outline: Vec<Line>,
+    features: Vec<Feature>,
+    places: Vec<Place>,
     view: Option<Viewport>,
     sel: Option<usize>,
     show: Show,
@@ -524,10 +681,12 @@ pub fn run(focus: Option<u64>, place: &str) -> Exit {
     };
     let now = api::now();
     let stores = stores_from(values);
+    let (features, places) = osm();
     let mut map = MapView {
-        towns: towns_of(&stores),
         stores,
         outline: outline(),
+        features,
+        places,
         view: None,
         sel: None,
         show: Show::All,
@@ -544,7 +703,7 @@ pub fn run(focus: Option<u64>, place: &str) -> Exit {
     }
     if !place.trim().is_empty() {
         map.search = Some(Search { text: place.trim().to_string(), sel: 0 });
-        if find(&map.stores, place, 1).is_empty() {
+        if map.find(place, 1).is_empty() {
             map.msg = c(format!("Nothing found for “{}”: try another spelling.", place.trim()), RED);
         } else {
             map.jump(0, 1);
@@ -636,8 +795,19 @@ impl MapView {
         let (_, _, cols, rows) = self.area();
         let (w, h) = self.dims();
         let mut cv = Canvas::new(cols, rows);
+        // what's on screen, in degrees, with a little margin for lines that cross the edge
+        let (north, west) = v.geo_of(-8.0, -8.0, w, h);
+        let (south, east) = v.geo_of(w + 8.0, h + 8.0, w, h);
+        let on_screen = |b: &Bounds| b.2 >= west && b.0 <= east && b.3 >= south && b.1 <= north;
+        for f in self.features.iter().filter(|f| v.scale >= f.feat.min_scale() && on_screen(&f.bbox)) {
+            for pair in f.points.windows(2) {
+                let a = v.dots_of(pair[0].1, pair[0].0, w, h);
+                let b = v.dots_of(pair[1].1, pair[1].0, w, h);
+                cv.line(a, b, f.feat.layer(), f.feat.color());
+            }
+        }
         for line in &self.outline {
-            let (layer, color) = if line.home { (2, COAST_COLOR) } else { (1, BORDER_COLOR) };
+            let (layer, color) = if line.home { (6, COAST_COLOR) } else { (1, BORDER_COLOR) };
             for pair in line.points.windows(2) {
                 let a = v.dots_of(pair[0].1, pair[0].0, w, h);
                 let b = v.dots_of(pair[1].1, pair[1].0, w, h);
@@ -660,9 +830,9 @@ impl MapView {
                 cv.marker((x / 2.0) as i64, (y / 4.0) as i64, s.kind.color());
             } else {
                 let layer = match s.kind {
-                    Kind::ToGo => 3,
-                    Kind::Supermarket => 4,
-                    Kind::Xl => 5,
+                    Kind::ToGo => 7,
+                    Kind::Supermarket => 8,
+                    Kind::Xl => 9,
                 };
                 cv.dot(x, y, layer, s.kind.color());
             }
@@ -688,38 +858,25 @@ impl MapView {
                     cv.put_spaced((x / 2.0) as i64 + 2, (y / 4.0) as i64, &s.short, TOWN_COLOR, false, 1, false);
                 }
             }
-        } else {
-            // the biggest towns that fit, a few per screen
-            let mut room = (cols * rows / 180).max(4);
-            for t in &self.towns {
-                if room == 0 || t.count < 2 {
-                    break;
-                }
-                let (x, y) = v.dots_of(t.lat, t.lon, w, h);
-                let label = t.name.as_str();
-                let col = (x / 2.0) as i64 - label.chars().count() as i64 / 2;
-                let row = (y / 4.0) as i64;
-                // a free spot just above or below the middle of town, else over its store markers
-                let placed = [-1, 1, -2, 2].iter().any(|d| cv.put_spaced(col, row + d, label, TOWN_COLOR, false, 2, false))
-                    || cv.put_spaced(col, row - 1, label, TOWN_COLOR, false, 1, true);
-                if placed {
-                    room -= 1;
-                }
-            }
         }
+        self.place_labels(&mut cv, v, w, h);
+        self.feature_labels(&mut cv, v, w, h, &on_screen);
+        // the credit the OpenStreetMap license asks for, in the corner
+        let credit = format!(" {OSM_CREDIT} ");
+        cv.put(cols as i64 - credit.chars().count() as i64, rows as i64 - 1, &credit, CREDIT_COLOR, true);
         if let Some((at, row, name)) = selected_label {
             cv.put(at, row, &name, SELECTED, true); // over anything drawn since
         }
         let mut lines = cv.lines();
         if let Some(search) = &self.search {
-            let hits = find(&self.stores, &search.text, rows.saturating_sub(3).min(10));
+            let hits = self.find(&search.text, rows.saturating_sub(3).min(10));
             let cursor = if ui::color_enabled() { "\x1b[7m \x1b[0m" } else { "_" };
             let mut over = vec![format!(" {} {}{cursor}", c("Find:", ui::BLUE), search.text)];
             if hits.is_empty() && !search.text.trim().is_empty() {
-                over.push(format!("   {}", c("No town, street, postal code or store found.", DIM)));
+                over.push(format!("   {}", c("No place, street, postal code or store found.", DIM)));
             }
             for (n, hit) in hits.iter().enumerate() {
-                let line = format!("   {}", hit_label(&self.stores, hit));
+                let line = format!("   {}", hit_label(&self.stores, &self.places, hit));
                 over.push(if n == search.sel { ui::highlight(&line) } else { line });
             }
             over.push(c("─".repeat(cols), ui::BORDER));
@@ -730,6 +887,66 @@ impl MapView {
             }
         }
         lines
+    }
+
+    /// Names of cities, towns and villages: the bigger ones first, more as you zoom in, a few per screen.
+    fn place_labels(&self, cv: &mut Canvas, v: Viewport, w: f64, h: f64) {
+        let mut room = (cv.w * cv.h / 150).max(4);
+        for p in &self.places {
+            let (min_scale, color) = match p.kind {
+                PlaceKind::City => (0.0, CITY_COLOR),
+                PlaceKind::Town => (60.0, TOWN_COLOR),
+                PlaceKind::Village => (900.0, VILLAGE_COLOR),
+            };
+            if room == 0 {
+                break;
+            }
+            if v.scale < min_scale {
+                continue;
+            }
+            let (x, y) = v.dots_of(p.lat, p.lon, w, h);
+            if x < 0.0 || y < 0.0 || x >= w || y >= h {
+                continue;
+            }
+            let col = (x / 2.0) as i64 - p.name.chars().count() as i64 / 2;
+            let row = (y / 4.0) as i64;
+            // a free spot on or around the middle of the place; cities may go over store markers
+            let gap = if p.kind == PlaceKind::Village { 1 } else { 2 };
+            let placed = [0, -1, 1].iter().any(|d| cv.put_spaced(col, row + d, &p.name, color, false, gap, false))
+                || (p.kind == PlaceKind::City && cv.put_spaced(col, row - 1, &p.name, color, false, 1, true));
+            if placed {
+                room -= 1;
+            }
+        }
+    }
+
+    /// Road numbers like their signs, and names of rivers, canals and lakes: once each, where they fit.
+    fn feature_labels(&self, cv: &mut Canvas, v: Viewport, w: f64, h: f64, on_screen: &dyn Fn(&Bounds) -> bool) {
+        let mut done = std::collections::HashSet::new();
+        for f in &self.features {
+            let (min_scale, style): (f64, &str) = match f.feat {
+                Feat::Motorway => (450.0, MOTORWAY_SIGN),
+                Feat::Trunk | Feat::Primary => (1_600.0, N_ROAD_SIGN),
+                Feat::River | Feat::Lake => (250.0, WATER_LABEL),
+                Feat::Canal => (1_600.0, WATER_LABEL),
+            };
+            if f.label.is_empty() || v.scale < min_scale.max(f.feat.min_scale()) || !on_screen(&f.bbox) || done.contains(&f.label) {
+                continue;
+            }
+            // the middle of the part that's on screen
+            let inside: Vec<(f64, f64)> =
+                f.points.iter().map(|&(lon, lat)| v.dots_of(lat, lon, w, h)).filter(|&(x, y)| x >= 0.0 && y >= 0.0 && x < w && y < h).collect();
+            let Some(&(x, y)) = inside.get(inside.len() / 2) else { continue };
+            let text = if f.feat.is_road() { format!(" {} ", f.label) } else { f.label.clone() };
+            let col = (x / 2.0) as i64 - text.chars().count() as i64 / 2;
+            if cv.put_spaced(col, (y / 4.0) as i64, &text, style, false, 1, false) {
+                done.insert(f.label.clone());
+            }
+        }
+    }
+
+    fn find(&self, text: &str, limit: usize) -> Vec<Hit> {
+        find(&self.stores, &self.places, text, limit)
     }
 
     fn title_right(&mut self) -> String {
@@ -930,7 +1147,7 @@ impl MapView {
             KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => search.text.clear(),
             KeyCode::Up => search.sel = search.sel.saturating_sub(1),
             KeyCode::Down | KeyCode::Tab => {
-                let n = find(&self.stores, &search.text, limit).len();
+                let n = find(&self.stores, &self.places, &search.text, limit).len();
                 search.sel = (search.sel + 1).min(n.saturating_sub(1));
             }
             KeyCode::Backspace => {
@@ -953,7 +1170,7 @@ impl MapView {
     /// Go to search result `n`.
     fn jump(&mut self, n: usize, limit: usize) {
         let Some(search) = &self.search else { return };
-        let hits = find(&self.stores, &search.text, limit);
+        let hits = self.find(&search.text, limit);
         let Some(hit) = hits.into_iter().nth(n) else { return };
         let (w, h) = self.dims();
         match hit {
@@ -970,6 +1187,36 @@ impl MapView {
                     .filter(|(_, s)| s.city == name)
                     .min_by(|a, b| ((a.1.lat - v.lat).powi(2) + (a.1.lon - v.lon).powi(2)).total_cmp(&((b.1.lat - v.lat).powi(2) + (b.1.lon - v.lon).powi(2))))
                     .map(|(i, _)| i);
+            }
+            Hit::Place(i) => {
+                let p = &self.places[i];
+                let scale = match p.kind {
+                    PlaceKind::City => 1_500.0,
+                    PlaceKind::Town => 3_000.0,
+                    PlaceKind::Village => 5_000.0,
+                };
+                self.view = Some(Viewport { lat: p.lat, lon: p.lon, scale });
+                if let Some((s, m)) = nearest_store(&self.stores, p.lat, p.lon) {
+                    self.sel = Some(s);
+                    let name = self.stores[s].value["name"].as_str().unwrap_or("");
+                    self.msg = format!("{} {} has no AH; the nearest is AH {name}, {} away.", c("◉", SELECTED), p.name, ui::distance(Some(m as u64)));
+                    if self.view.is_some_and(|v| {
+                        let (x, y) = v.dots_of(self.stores[s].lat, self.stores[s].lon, w, h);
+                        x < 0.0 || y < 0.0 || x >= w || y >= h
+                    }) {
+                        // zoom out until the store is on screen too
+                        let st = &self.stores[s];
+                        let pad = 0.01;
+                        self.view = Some(Viewport::fit(
+                            p.lat.min(st.lat) - pad,
+                            p.lat.max(st.lat) + pad,
+                            p.lon.min(st.lon) - pad,
+                            p.lon.max(st.lon) + pad,
+                            w,
+                            h,
+                        ));
+                    }
+                }
             }
             Hit::Store(i) => self.focus(i),
             Hit::PostalCode(pc) => {
@@ -1049,7 +1296,7 @@ impl MapView {
             // the results are on rows 1.. under the search line
             let (_, _, _, rows) = self.area();
             let limit = rows.saturating_sub(3).min(10);
-            let n = find(&self.stores, &search.text, limit).len();
+            let n = self.find(&search.text, limit).len();
             if row >= 1 && row <= n {
                 self.jump(row - 1, limit);
             } else {
@@ -1180,17 +1427,69 @@ mod tests {
     }
 
     #[test]
+    fn osm_lines_are_delta_decoded() {
+        let (features, places) = parse_osm(
+            "# header\nR\tm\tA2\t500000,5200000 100,-50 -20,10\nW\tr\tWaal\t510000,5180000 5,5\nP\tv\tCothen\t531000,5199000\nR\tp\t\t1,1\n",
+        );
+        assert_eq!(features.len(), 2, "a line of one point is left out");
+        let a2 = &features[0];
+        assert_eq!((a2.feat, a2.label.as_str()), (Feat::Motorway, "A2"));
+        assert_eq!(a2.points, vec![(5.0, 52.0), (5.001, 51.9995), (5.0008, 51.9996)]);
+        assert_eq!(a2.bbox, (5.0, 51.9995, 5.001, 52.0));
+        assert_eq!(features[1].feat, Feat::River);
+        assert_eq!((places[0].name.as_str(), places[0].kind, places[0].lat), ("Cothen", PlaceKind::Village, 51.99));
+    }
+
+    #[test]
+    fn the_built_in_osm_data_covers_the_country() {
+        let (features, places) = osm();
+        let count = |f: Feat| features.iter().filter(|x| x.feat == f).count();
+        assert!(count(Feat::Motorway) > 100 && count(Feat::Primary) > 1000 && count(Feat::River) > 100, "roads and rivers");
+        assert!(features.iter().any(|f| f.feat == Feat::Motorway && f.label == "A2"));
+        assert!(places.iter().any(|p| p.name == "Amsterdam" && p.kind == PlaceKind::City));
+        assert!(places.len() > 2000, "cities, towns and villages");
+        assert_eq!(places[0].kind, PlaceKind::City, "biggest first");
+        for p in &places {
+            assert!((50.6..53.8).contains(&p.lat) && (3.0..7.4).contains(&p.lon), "{} is in the European Netherlands", p.name);
+        }
+        assert!(String::from_utf8_lossy(&{
+            let mut t = vec![];
+            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(OSM), &mut t).unwrap();
+            t
+        })
+        .contains("OpenStreetMap contributors"), "the data file carries its license");
+    }
+
+    #[test]
+    fn places_without_a_store_are_found_with_the_nearest_one() {
+        let s = stores();
+        let places = vec![
+            Place { name: "Utrecht".into(), kind: PlaceKind::City, lat: 52.09, lon: 5.12 },
+            Place { name: "Cothen".into(), kind: PlaceKind::Village, lat: 51.995, lon: 5.31 },
+        ];
+        let hits = find(&s, &places, "cothen", 10);
+        assert!(matches!(hits[..], [Hit::Place(1)]));
+        assert!(matches!(find(&s, &places, "utrecht", 10)[0], Hit::Town { .. }), "a place with stores is found as the town, once");
+        assert_eq!(find(&s, &places, "utrecht", 10).iter().filter(|h| matches!(h, Hit::Place(_))).count(), 0);
+        let (nearest, m) = nearest_store(&s, 51.995, 5.31).unwrap();
+        assert_eq!(nearest, 0, "Twijnstraat is nearest to Cothen");
+        assert!((16_000.0..16_400.0).contains(&m), "{m} m: 10 km north-south, 12.7 km east-west");
+        assert!(ui::strip(&hit_label(&s, &places, &hits[0])).contains("village · nearest AH 16.2 km"));
+    }
+
+    #[test]
     fn search_finds_towns_first_then_stores() {
         let s = stores();
-        let hits = find(&s, "utrecht", 10);
+        let hits = find(&s, &[], "utrecht", 10);
         assert!(matches!(&hits[0], Hit::Town { name, count: 2, .. } if name == "Utrecht"));
         assert!(matches!(hits[1], Hit::Store(_)) && hits.len() == 3);
-        assert!(matches!(find(&s, "gravenhage", 10)[0], Hit::Town { .. }), "'s-Gravenhage by its main word");
-        assert!(matches!(find(&s, "spui", 10)[0], Hit::Store(2)));
-        assert!(matches!(find(&s, "stationshal utrecht", 10)[0], Hit::Store(1)), "words in any order");
-        assert!(matches!(find(&s, "3511", 10)[..], [Hit::Store(_), Hit::Store(_)]), "postal code digits");
-        assert!(matches!(find(&s, "3511 zk", 10)[0], Hit::PostalCode(ref pc) if pc == "3511ZK"), "a whole postal code asks AH");
-        assert!(find(&s, "  ", 10).is_empty() && find(&s, "amsterdam", 10).is_empty());
-        assert_eq!(find(&s, "utrecht", 1).len(), 1);
+        assert!(matches!(find(&s, &[], "gravenhage", 10)[0], Hit::Town { .. }), "'s-Gravenhage by its main word");
+        assert!(matches!(find(&s, &[], "spui", 10)[0], Hit::Store(2)));
+        assert!(matches!(find(&s, &[], "stationshal utrecht", 10)[0], Hit::Store(1)), "words in any order");
+        assert!(matches!(find(&s, &[], "3511", 10)[..], [Hit::Store(_), Hit::Store(_)]), "postal code digits");
+        assert!(matches!(find(&s, &[], "3511 zk", 10)[0], Hit::PostalCode(ref pc) if pc == "3511ZK"), "a whole postal code asks AH");
+        assert!(find(&s, &[], "  ", 10).is_empty() && find(&s, &[], "amsterdam", 10).is_empty());
+        assert_eq!(find(&s, &[], "utrecht", 1).len(), 1);
     }
 }
+

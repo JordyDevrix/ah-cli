@@ -191,8 +191,9 @@ pub fn screen(title: &str, right: &str, body: Vec<String>, status: &str, keys: &
         lines.push(c(format!("╰{}╯", "─".repeat(inner)), BORDER));
         lines.push(format!(" {}", fit(status)));
         let crumbs = app::crumbs();
-        let room = w.saturating_sub(ui::width(&crumbs) + 4);
-        lines.push(format!(" {crumbs}   {}", ui::keys(keys, room)));
+        let version = crate::update::label();
+        let room = w.saturating_sub(ui::width(&crumbs) + ui::width(&version) + 6);
+        lines.push(with_right(format!(" {crumbs}   {}", ui::keys(keys, room)), &version, w));
     } else {
         lines.push(ui::title_bar(title, right, w));
         for l in body.iter().take(h.saturating_sub(4)) {
@@ -201,9 +202,17 @@ pub fn screen(title: &str, right: &str, body: Vec<String>, status: &str, keys: &
         }
         lines.push(String::new());
         lines.push(format!(" {}", fit(status)));
-        lines.push(format!(" {}", ui::keys(keys, w.saturating_sub(2))));
+        let version = crate::update::label();
+        let room = w.saturating_sub(ui::width(&version) + 4);
+        lines.push(with_right(format!(" {}", ui::keys(keys, room)), &version, w));
     }
     draw(&lines);
+}
+
+/// `left`, with `right` against the right edge of a `w`-column line (left out when there's no room).
+fn with_right(left: String, right: &str, w: usize) -> String {
+    let gap = w.saturating_sub(ui::width(&left) + ui::width(right) + 1);
+    if gap == 0 { left } else { format!("{left}{}{right}", " ".repeat(gap)) }
 }
 
 /// A view with just a message (for errors); Esc goes back, the view keys work.
