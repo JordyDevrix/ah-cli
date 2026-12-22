@@ -4,7 +4,12 @@
 #   2. scripts/next-version.sh picks the version from the commits since the last vX.Y.Z tag:
 #        BREAKING CHANGE, "feat!:" or [major]  ->  major     feat: or [minor]  ->  minor     else  ->  patch
 #   3. Cargo.toml and Cargo.lock get that version in a "Release vX.Y.Z [skip ci]" commit on main
-#   4. the commit is tagged vX.Y.Z, and a Forgejo release is made with the commit list and a Linux binary
+#   4. the commit is tagged vX.Y.Z, and a Forgejo release is made with the commit list and binaries for Linux
+#      (x86-64) and macOS (Apple Silicon and Intel), each with its SHA-256, for `ah update`
+#
+# The macOS binaries are cross-compiled here with cargo-zigbuild (Zig as the linker; it signs them ad hoc, as
+# Apple Silicon requires, and scripts/check-macos-signature.py checks that signature). Both tools are pinned
+# and checked against their SHA-256 before use. No Apple SDK is needed: ah links no Apple frameworks.
 #
 # Pushing to main needs write access. The automatic token has it unless main is a protected branch; then add
 # a repository secret RELEASE_TOKEN (a token with repository write access, of a user allowed to push to main).
@@ -50,12 +55,10 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Next version: ${version:-none}"
 
-      - name: Commit the version and tag it
+      - name: Set the version
         if: steps.version.outputs.version != ''
         run: |
           v=${{ steps.version.outputs.version }}
-          git config user.name "release-bot"
-          git config user.email "release-bot@noreply.invalid"
           # releases are cut from main as it is now; if main moved on meanwhile the push below fails safely
           git switch --quiet main
           git reset --quiet --hard "${{ github.sha }}"
@@ -63,20 +66,59 @@ jobs:
           # the package's own entry in Cargo.lock: the line after name = "ah-cli"
           sed -i "/^name = \"ah-cli\"$/{n;s/^version = \".*\"/version = \"$v\"/}" Cargo.lock
           cargo metadata --locked --format-version 1 >/dev/null # the lock file still fits
-          if ! git diff --quiet; then
-            git commit --quiet -am "Release v$v [skip ci]"
+
+      # every binary is built before anything is tagged or pushed: a failed build leaves no half-made release
+      - name: Build the binaries
+        if: steps.version.outputs.version != ''
+        env:
+          ZIG: "0.17.1"
+          ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          ZIGBUILD: "v0.25.1"
+          ZIGBUILD_SHA256: 20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715
+        run: |
+          v=${{ steps.version.outputs.version }}
+          here=$PWD
+          mkdir dist
+          cargo build --release --locked
+          cp target/release/ah "dist/ah-$v-x86_64-linux-gnu"
+          test "$(./target/release/ah --version)" = "ah $v"
+          # macOS: Zig and cargo-zigbuild, pinned and checked
+          mkdir -p /opt/cross && cd /opt/cross
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/$ZIG/zig-x86_64-linux-$ZIG.tar.xz"
+          curl -fsSL -o zigbuild.tar.xz "https://github.com/rust-cross/cargo-zigbuild/releases/download/$ZIGBUILD/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c
+          echo "$ZIGBUILD_SHA256  zigbuild.tar.xz" | sha256sum -c
+          tar xf zig.tar.xz && tar xf zigbuild.tar.xz
+          export PATH="/opt/cross/zig-x86_64-linux-$ZIG:/opt/cross/cargo-zigbuild-x86_64-unknown-linux-musl:$PATH"
+          cd "$here"
+          # Rust's own minimum macOS versions (Zig would pick its newest); no stripping, because that would
+          # come after Zig's signature and break it
+          export CARGO_PROFILE_RELEASE_STRIP=false
+          for target in aarch64-apple-darwin:11.0 x86_64-apple-darwin:10.12; do
+            name=${target%:*}
+            rustup target add "$name"
+            MACOSX_DEPLOYMENT_TARGET=${target#*:} cargo zigbuild --release --locked --target "$name"
+            cp "target/$name/release/ah" "dist/ah-$v-$name"
+          done
+          # Apple Silicon runs only validly signed code: check the signature's page hashes (Intel Macs don't
+          # need one; the updater signs either again with the Mac's codesign when it installs)
+          command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3-minimal >/dev/null; }
+          python3 -I scripts/check-macos-signature.py "dist/ah-$v-aarch64-apple-darwin"
+          cd dist
+          for f in ah-*; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+
+      - name: Commit the version and tag it
+        if: steps.version.outputs.version != ''
+        run: |
+          v=${{ steps.version.outputs.version }}
+          git config user.name "release-bot"
+          git config user.email "release-bot@noreply.invalid"
+          if ! git diff --quiet -- Cargo.toml Cargo.lock; then
+            git commit --quiet -m "Release v$v [skip ci]" -- Cargo.toml Cargo.lock
           fi
           git tag -a "v$v" -m "v$v"
           git push --quiet origin main "v$v"
-
-      - name: Build the Linux binary
-        if: steps.version.outputs.version != ''
-        run: |
-          cargo build --release --locked
-          v=${{ steps.version.outputs.version }}
-          mkdir dist
-          cp target/release/ah "dist/ah-$v-x86_64-linux-gnu"
-          (cd dist && sha256sum "ah-$v-x86_64-linux-gnu" > "ah-$v-x86_64-linux-gnu.sha256")
 
       - name: Make the release
         if: steps.version.outputs.version != ''

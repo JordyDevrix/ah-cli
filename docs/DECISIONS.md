@@ -29,8 +29,21 @@ quickly, and many won't follow the repository.
 That way a fork updates from itself. It sends no account or usage data (see
 [Security and privacy](SECURITY_PRIVACY.md)). `AH_NO_UPDATE=1` turns it off entirely.
 
+**Platforms.** Releases carry binaries for Linux x86-64 and macOS, both Apple Silicon (macOS 11 and later)
+and Intel (10.12 and later). There is no Mac runner, so the macOS ones are cross-compiled on the Linux runner
+with cargo-zigbuild, which uses Zig as the linker:
+- Apple's SDK isn't needed and isn't used (its license allows it only on Apple hardware). For that, ah links
+  no Apple frameworks: the one place that calls them, making ah the handler for `appie://` logins, loads
+  CoreFoundation and CoreServices at runtime with `dlopen`, as Rust's standard library does itself.
+- Apple Silicon runs only signed code. Zig signs the binary ad hoc. Stripping is off for these builds, because
+  it would change the file after signing, and `scripts/check-macos-signature.py` recomputes the signature's
+  page hashes, so a broken signature stops the release.
+- The updater signs each new binary ad hoc once more with the Mac's own `codesign` before trying it out.
+
+Building and signing are checked in CI; running on a real Mac isn't, as there is none.
+
 **Still open.** Signed releases (minisign or similar), so that even a compromised release server couldn't push
-a binary; and release binaries for macOS and Linux on ARM.
+a binary; and binaries for Linux on ARM.
 
 ---
 

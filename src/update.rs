@@ -28,8 +28,16 @@ const RETRY_AFTER: f64 = 3600.0;
 const MAX_BINARY: u64 = 64 << 20;
 
 /// The release binary for this platform is named `ah-<version>-<this>`; None where no binary is published.
-pub const PLATFORM: Option<&str> =
-    if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) { Some("x86_64-linux-gnu") } else { None };
+/// The release workflow builds exactly these (a test checks that the two agree).
+pub const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
+    Some("x86_64-linux-gnu")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("aarch64-apple-darwin")
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    Some("x86_64-apple-darwin")
+} else {
+    None
+};
 
 // ------------------------------------------------------------------------- versions
 
@@ -177,6 +185,11 @@ pub fn install(release: &Release) -> Result<(), String> {
         e
     };
     write_executable(&tmp, &data).map_err(|e| cleanup(format!("can't write to {}: {e}", dir.display())))?;
+    // macOS runs only signed code on Apple Silicon. The release is signed ad hoc when it's built; signing it
+    // again here, with the codesign every Mac has, makes sure. Should it fail, the try-out below tells.
+    if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&tmp).output();
+    }
     // the new binary must run here and be the version it claims, before it replaces anything
     let out = std::process::Command::new(&tmp)
         .arg("--version")
@@ -479,6 +492,17 @@ mod tests {
         assert_eq!(parse_release(&r, Some("aarch64-apple-darwin")).unwrap().binary, None, "no checksum, no install");
         assert_eq!(parse_release(&r, None).unwrap().binary, None);
         assert!(parse_release(&json!({"tag_name": "latest"}), None).is_none());
+    }
+
+    #[test]
+    fn the_release_workflow_builds_every_platform_the_updater_knows() {
+        let workflow = include_str!("../.forgejo/workflows/release.yml");
+        for platform in ["x86_64-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            assert!(workflow.contains(platform), "release.yml publishes ah-<version>-{platform}");
+        }
+        if let Some(p) = PLATFORM {
+            assert!(workflow.contains(p));
+        }
     }
 
     #[test]

@@ -137,30 +137,50 @@ mod macos {
         set_default_handler("appie", BUNDLE_ID)
     }
 
+    /// The two frameworks are loaded when needed, not linked: that keeps the binary buildable on Linux for
+    /// macOS without Apple's SDK (Rust's standard library loads CoreFoundation the same way).
     #[cfg(target_os = "macos")]
     fn set_default_handler(scheme: &str, bundle_id: &str) -> bool {
-        use std::ffi::{CString, c_char, c_void};
+        use std::ffi::{CStr, CString, c_char, c_void};
         type CFStringRef = *const c_void;
+        type CreateString = unsafe extern "C" fn(*const c_void, *const c_char, u32) -> CFStringRef;
+        type Release = unsafe extern "C" fn(*const c_void);
+        type SetHandler = unsafe extern "C" fn(CFStringRef, CFStringRef) -> i32;
         const UTF8: u32 = 0x0800_0100;
-        #[link(name = "CoreFoundation", kind = "framework")]
-        unsafe extern "C" {
-            fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
-            fn CFRelease(cf: *const c_void);
+        const CORE_FOUNDATION: &CStr = c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+        const CORE_SERVICES: &CStr = c"/System/Library/Frameworks/CoreServices.framework/CoreServices";
+
+        /// A function from a framework, or None when it isn't there.
+        unsafe fn function(framework: &CStr, name: &CStr) -> Option<*mut c_void> {
+            let lib = unsafe { libc::dlopen(framework.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            if lib.is_null() {
+                return None;
+            }
+            // the framework stays loaded: it's a system library, already in every process's shared cache
+            let f = unsafe { libc::dlsym(lib, name.as_ptr()) };
+            (!f.is_null()).then_some(f)
         }
-        #[link(name = "CoreServices", kind = "framework")]
-        unsafe extern "C" {
-            fn LSSetDefaultHandlerForURLScheme(scheme: CFStringRef, bundle_id: CFStringRef) -> i32;
-        }
+
         let (Ok(scheme), Ok(bundle)) = (CString::new(scheme), CString::new(bundle_id)) else { return false };
         unsafe {
-            let s = CFStringCreateWithCString(std::ptr::null(), scheme.as_ptr(), UTF8);
-            let b = CFStringCreateWithCString(std::ptr::null(), bundle.as_ptr(), UTF8);
-            if s.is_null() || b.is_null() {
+            let (Some(create), Some(release), Some(set)) = (
+                function(CORE_FOUNDATION, c"CFStringCreateWithCString"),
+                function(CORE_FOUNDATION, c"CFRelease"),
+                function(CORE_SERVICES, c"LSSetDefaultHandlerForURLScheme"),
+            ) else {
                 return false;
+            };
+            let create: CreateString = std::mem::transmute(create);
+            let release: Release = std::mem::transmute(release);
+            let set: SetHandler = std::mem::transmute(set);
+            let s = create(std::ptr::null(), scheme.as_ptr(), UTF8);
+            let b = create(std::ptr::null(), bundle.as_ptr(), UTF8);
+            let status = if s.is_null() || b.is_null() { -1 } else { set(s, b) };
+            for cf in [s, b] {
+                if !cf.is_null() {
+                    release(cf);
+                }
             }
-            let status = LSSetDefaultHandlerForURLScheme(s, b);
-            CFRelease(s);
-            CFRelease(b);
             status == 0
         }
     }

@@ -34,9 +34,9 @@ On macOS, settings live in `~/Library/Application Support/ah-cli` and caches in 
 ### Updates
 
 ah keeps itself up to date. When you use it in a terminal, it looks for a new release at most once a day, in
-a separate background process, so no command waits for it. On Linux x86-64 it installs the new version by itself and says
-so the next time you start it. Elsewhere, and when automatic updates are off, it tells you a new version is
-there.
+a separate background process, so no command waits for it. On Linux (x86-64) and macOS (Apple Silicon and Intel) it installs
+the new version by itself and says so the next time you start it. Elsewhere, and when automatic updates are
+off, it tells you a new version is there.
 
 ```sh
 ah update              # install the newest release now
