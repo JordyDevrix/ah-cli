@@ -449,8 +449,9 @@ fn help() {
 pub fn run(start: View) -> CmdResult {
     let screen = tui::Screen::enter().map_err(|e| fail(&format!("Can't use the terminal: {e}")))?;
     ACTIVE.store(true, Ordering::Relaxed);
-    if matches!(start, View::Home) {
-        crate::splash::play_fullscreen();
+    if matches!(start, View::Home) && !crate::splash::play_fullscreen() {
+        ACTIVE.store(false, Ordering::Relaxed);
+        return Ok(()); // Ctrl-C or q during the welcome
     }
     refresh_info();
     let mut view = start;

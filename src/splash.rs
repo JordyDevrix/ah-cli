@@ -1,281 +1,285 @@
-//! The welcome banner of the interactive shell, and its animated version: the cart rolls in with its
-//! wheels turning, groceries drop into the basket, the text types itself and a glint runs over the
-//! cart. Any key skips it; AH_NO_SPLASH=1 turns it off.
+//! The welcome screen. The name decrypts itself out of hex noise, left to right, in a cyan-to-violet
+//! gradient; a scanline runs over it; then a short boot log types out what ah knows at start (version,
+//! login, cached answers, bonus week) and a bar fills. About 1.2 s. Any key skips it; AH_NO_SPLASH=1 turns
+//! it off. Nothing here asks AH anything: the log only reads local state.
 
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, execute, terminal};
 
-use crate::ui::{self, BLUE, BOLD, DIM, c};
-
-/// Original art (deliberately not AH's logo).
-const BANNER: &str = include_str!("../ascii-banner.txt");
+use crate::ui;
 
 const FRAME: Duration = Duration::from_millis(30);
-/// Frames of each phase; see `Scene::at`.
-const ROLL: usize = 16;
-const DROP_START: usize = 12;
-const TEXT_START: usize = 16;
-const GLINT_START: usize = 30;
-const GLINT_FRAMES: usize = 14;
-const LAST_FRAME: usize = GLINT_START + GLINT_FRAMES;
+/// Every letter has locked by this frame.
+const DECRYPT_END: usize = 18;
+/// The scanline runs over the logo from this frame, one row per frame.
+const SCAN_START: usize = 18;
+const SUBTITLE_START: usize = 12;
+/// The boot log: one line every `BOOT_STEP` frames from `BOOT_START`.
+const BOOT_START: usize = 20;
+const BOOT_STEP: usize = 3;
+const BAR_START: usize = 20;
+const BAR_END: usize = 36;
+const NOTICE_START: usize = 34;
+const LAST_FRAME: usize = 40;
+/// How long the finished screen stays before the app opens (any key cuts it short).
+const HOLD: Duration = Duration::from_millis(700);
+const BAR_WIDTH: usize = 32;
 
-// ------------------------------------------------------------------------- canvas
-
-fn rgb(r: u8, g: u8, b: u8) -> String {
-    format!("38;2;{r};{g};{b}")
-}
-
-/// A grid of characters, each with its own SGR style.
-struct Canvas {
-    w: usize,
-    cells: Vec<Vec<(char, String)>>,
-}
-
-impl Canvas {
-    fn new(w: usize, h: usize) -> Self {
-        Canvas { w, cells: vec![vec![(' ', String::new()); w]; h] }
-    }
-
-    fn put(&mut self, x: isize, y: isize, ch: char, style: &str) {
-        if x < 0 || y < 0 || x as usize >= self.w || y as usize >= self.cells.len() {
-            return;
-        }
-        self.cells[y as usize][x as usize] = (ch, style.to_string());
-    }
-
-    /// Text from x, at most `limit` characters of it.
-    fn text(&mut self, x: isize, y: isize, s: &str, style: &str, limit: usize) -> usize {
-        let mut n = 0;
-        for (i, ch) in s.chars().enumerate().take(limit) {
-            self.put(x + i as isize, y, ch, style);
-            n += 1;
-        }
-        n
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.cells
-            .iter()
-            .map(|row| {
-                let mut out = String::new();
-                let mut run = String::new();
-                let mut style = "";
-                for (ch, s) in row {
-                    let s = if *ch == ' ' { "" } else { s.as_str() }; // don't colour blanks
-                    if s != style && !run.is_empty() {
-                        out += &c(std::mem::take(&mut run), style);
-                    }
-                    style = s;
-                    run.push(*ch);
-                }
-                out += &c(run, style);
-                out.trim_end().to_string()
-            })
-            .collect()
-    }
-}
-
-// ------------------------------------------------------------------------- the art
-
-/// The cart's rows, blank rows and common indentation trimmed, padded to one width.
-fn cart_rows() -> Vec<String> {
-    let rows: Vec<&str> = BANNER.lines().map(str::trim_end).collect();
-    let first = rows.iter().position(|r| !r.is_empty()).unwrap_or(0);
-    let last = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
-    let rows = &rows[first..last.max(first)];
-    let indent = rows.iter().filter(|r| !r.is_empty()).map(|r| r.len() - r.trim_start().len()).min().unwrap_or(0);
-    let width = rows.iter().map(|r| r.len().saturating_sub(indent)).max().unwrap_or(0);
-    rows.iter().map(|r| format!("{:<width$}", r.get(indent..).unwrap_or(""))).collect()
-}
-
-/// Groceries peeking out of the basket: (column, glyphs from the top down, colour).
-const GROCERIES: [(isize, &str, (u8, u8, u8)); 6] = [
-    (10, "●", (226, 61, 47)),    // apple
-    (14, "▼", (255, 140, 26)),   // carrot
-    (18, "■", (250, 204, 40)),   // cheese
-    (22, "▮▮", (235, 238, 242)), // milk
-    (26, "●", (118, 190, 64)),   // lime
-    (30, "◆", (160, 92, 190)),   // grapes
+/// "AH-CLI" in a block font with a box-drawing shadow. Original lettering of the project's name.
+const GLYPHS: [[&str; 6]; 6] = [
+    [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+    ["██╗  ██╗", "██║  ██║", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+    ["       ", "       ", "██████╗", "╚═════╝", "       ", "       "],
+    [" ██████╗", "██╔════╝", "██║     ", "██║     ", "╚██████╗", " ╚═════╝"],
+    ["██╗     ", "██║     ", "██║     ", "██║     ", "███████╗", "╚══════╝"],
+    ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
 ];
-/// The row the groceries rest on (just above the basket's rim).
-const REST_ROW: isize = 1;
+const LOGO_ROWS: usize = 6;
+const NOISE: &[u8] = b"0123456789abcdef#$%&*+=<>/\\|";
 
-const BLUE_RGB: (u8, u8, u8) = (0, 160, 226);
+// ------------------------------------------------------------------------- what the log says
 
-fn cart_style(ch: char, glint: Option<f32>, x: isize) -> String {
-    let base = match ch {
-        '+' => BLUE_RGB,
-        ':' | ';' => (110, 195, 240),
-        '.' | '\'' => (190, 230, 250),
-        _ => return String::new(),
-    };
-    let (r, g, b) = match glint {
-        Some(gx) => {
-            let d = (x as f32 - gx).abs();
-            let k = (1.0 - d / 4.0).clamp(0.0, 1.0);
-            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k) as u8;
-            (mix(base.0, 255), mix(base.1, 255), mix(base.2, 255))
-        }
-        None => base,
-    };
-    let bold = if ch == '+' { "1;" } else { "" };
-    format!("{bold}{}", rgb(r, g, b))
+/// The facts in the boot log, read once from local state.
+pub struct Info {
+    version: String,
+    session: String,
+    cache: usize,
+    week: String,
 }
 
-/// The welcome text: lines of (text, style) segments.
-fn text_lines() -> Vec<Vec<(String, &'static str)>> {
-    let cmd = |name: &str, what: &str| vec![(format!("{name:<22}"), BOLD), (format!("  {what}"), "")];
-    vec![
-        vec![("ah-cli".into(), BLUE), (" · groceries in your terminal".into(), BOLD)],
-        vec![("Unofficial solo project: not made,".into(), DIM)],
-        vec![("maintained or sponsored by Albert Heijn".into(), DIM)],
-        vec![],
-        cmd("1 – 6", "search, offers, cart, categories, card, account"),
-        cmd("↑↓  ←→  Enter", "select, page, open"),
-        cmd("+  -", "add to or take from your cart"),
-        cmd("/", "search"),
-        cmd(":", "a command: :search kaas, :add 2x melk"),
-        cmd("?", "all keys"),
-        vec![],
-        vec![("Or from your shell: ah search \"bananen brood\"".into(), DIM)],
-        vec![("Esc goes back · q or Ctrl-C quits".into(), DIM)],
-    ]
-}
-
-fn text_width(lines: &[Vec<(String, &'static str)>]) -> usize {
-    lines.iter().map(|l| l.iter().map(|(s, _)| s.chars().count()).sum::<usize>()).max().unwrap_or(0)
-}
-
-// ------------------------------------------------------------------------- scenes
-
-/// Where everything is in one frame.
-struct Scene {
-    cart_x: isize,
-    wheels_turned: bool,
-    /// Each grocery's bottom row; None while not dropped yet.
-    groceries: Vec<Option<f32>>,
-    /// Characters of the text shown, per line.
-    text: Vec<usize>,
-    glint: Option<f32>,
-}
-
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
-}
-
-impl Scene {
-    fn done() -> Self {
-        Scene {
-            cart_x: 0,
-            wheels_turned: false,
-            groceries: vec![Some(REST_ROW as f32); GROCERIES.len()],
-            text: vec![usize::MAX; text_lines().len()],
-            glint: None,
+impl Info {
+    fn now() -> Info {
+        let start = crate::cache::week_start(crate::api::now());
+        let date = crate::cache::date;
+        Info {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            session: if crate::api::is_logged_in() { "logged in".into() } else { "anonymous (6 in the app to log in)".into() },
+            cache: crate::cache::disk_entries(),
+            week: format!("{} – {}", date(start), date(start + 6.0 * 86400.0)),
         }
     }
 
-    /// Frame `f` of the animation (`f >= LAST_FRAME` is the final picture).
-    fn at(f: usize, cart_w: usize) -> Self {
-        if f >= LAST_FRAME {
-            return Scene::done();
-        }
-        let roll = f as f32 / ROLL as f32;
-        let start = -(cart_w as isize) - 4;
-        let cart_x = if f >= ROLL { 0 } else { start + ((-start) as f32 * ease_out(roll)).round() as isize };
-        let groceries = (0..GROCERIES.len())
-            .map(|i| {
-                let t = f as f32 - (DROP_START + i * 2) as f32;
-                (t >= 0.0).then(|| (-3.0 + 0.35 * t * t).min(REST_ROW as f32))
-            })
-            .collect();
-        let text = text_lines()
-            .iter()
-            .enumerate()
-            .map(|(j, _)| (f.saturating_sub(TEXT_START + j)) * 7)
-            .map(|n| if f < TEXT_START { 0 } else { n })
-            .collect();
-        let glint = (f >= GLINT_START).then(|| -4.0 + (f - GLINT_START) as f32 * (cart_w as f32 + 8.0) / GLINT_FRAMES as f32);
-        Scene {
-            cart_x,
-            wheels_turned: f < ROLL && (f / 2) % 2 == 1,
-            groceries,
-            text,
-            glint,
+    fn lines(&self) -> [(&'static str, String); 4] {
+        [
+            ("version", format!("ah-cli {} · AGPL-3.0-or-later", self.version)),
+            ("session", self.session.clone()),
+            ("cache", format!("{} answers on disk", self.cache)),
+            ("bonus", format!("week of {}", self.week)),
+        ]
+    }
+}
+
+// ------------------------------------------------------------------------- drawing
+
+/// One line of cells, each a character and its SGR style ("" for none).
+type Line = Vec<(char, String)>;
+
+fn fg(r: u8, g: u8, b: u8) -> String {
+    if ui::truecolor() { format!("38;2;{r};{g};{b}") } else { format!("38;5;{}", ui::rgb_to_256(r, g, b)) }
+}
+
+fn lerp(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)).round() as u8
+}
+
+/// Cyan on the left to violet on the right; `dark` for the shadow.
+fn gradient(t: f32, dark: bool) -> String {
+    let (r, g, b) = (lerp(0, 168, t), lerp(229, 85, t), lerp(255, 247, t));
+    if dark { fg(r / 3 + 10, g / 3 + 10, b / 3 + 20) } else { fg(r, g, b) }
+}
+
+const GREEN: (u8, u8, u8) = (80, 250, 160);
+const AMBER: (u8, u8, u8) = (255, 196, 70);
+const GREY: (u8, u8, u8) = (110, 120, 135);
+const LIGHT: (u8, u8, u8) = (200, 210, 225);
+
+fn ink((r, g, b): (u8, u8, u8)) -> String {
+    fg(r, g, b)
+}
+
+fn text(line: &mut Line, s: &str, style: &str) {
+    line.extend(s.chars().map(|ch| (ch, style.to_string())));
+}
+
+/// A small integer hash, so the noise is random-looking but the same on every run (and testable).
+fn hash(a: usize, b: usize, c: usize) -> usize {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ c as u64;
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (h ^ (h >> 32)) as usize
+}
+
+/// The logo as rows of characters.
+fn logo() -> Vec<Vec<char>> {
+    (0..LOGO_ROWS)
+        .map(|r| GLYPHS.iter().map(|g| g[r]).collect::<Vec<_>>().join(" ").chars().collect())
+        .collect()
+}
+
+/// When the cell at column `x` of `width` becomes noise, and when it locks into its letter.
+fn timing(x: usize, row: usize, width: usize) -> (usize, usize) {
+    let lock = 1 + x * (DECRYPT_END - 6) / width.max(1) + hash(x, row, 7) % 5;
+    (lock.saturating_sub(3 + hash(x, row, 11) % 4), lock.min(DECRYPT_END))
+}
+
+fn logo_line(row: usize, chars: &[char], f: usize) -> Line {
+    let width = chars.len();
+    let scan = f.checked_sub(SCAN_START) == Some(row);
+    chars
+        .iter()
+        .enumerate()
+        .map(|(x, &ch)| {
+            if ch == ' ' {
+                return (' ', String::new());
+            }
+            let (appear, lock) = timing(x, row, width);
+            let t = x as f32 / width.max(1) as f32;
+            if f < appear {
+                (' ', String::new())
+            } else if f < lock {
+                let n = NOISE[hash(x, row, f) % NOISE.len()] as char;
+                let fresh = f + 1 >= lock; // about to lock: brighter
+                (n, ink(if fresh { LIGHT } else { (40, 150, 110) }))
+            } else if scan {
+                (ch, if ch == '█' { fg(240, 255, 255) } else { gradient(t, false) })
+            } else {
+                (ch, gradient(t, ch != '█'))
+            }
+        })
+        .collect()
+}
+
+/// The first `n` characters of `s`.
+fn typed(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// One frame of the welcome screen; every frame has the same number of lines. `compact` leaves out the big
+/// logo (for narrow terminals).
+fn frame(f: usize, info: &Info, compact: bool) -> Vec<String> {
+    let mut lines: Vec<Line> = vec![];
+    if compact {
+        let mut l = Line::new();
+        text(&mut l, "▓▒░ ", &gradient(0.0, false));
+        text(&mut l, "ah-cli", &format!("1;{}", gradient(0.5, false)));
+        lines.push(l);
+    } else {
+        for (row, chars) in logo().iter().enumerate() {
+            lines.push(logo_line(row, chars, f));
         }
     }
+    lines.push(Line::new());
 
-    /// Draw it; the text goes right of the cart when `side_by_side`, else below it.
-    fn draw(&self, side_by_side: bool) -> Vec<String> {
-        let cart = cart_rows();
-        let cart_w = cart.first().map(|r| r.chars().count()).unwrap_or(0);
-        let text = text_lines();
-        let text_w = text_width(&text);
-        let margin = 2isize;
-        let (w, h, text_x, text_y) = if side_by_side {
-            (margin as usize + cart_w + 2 + text_w, cart.len().max(text.len()), margin + cart_w as isize + 2, 0)
+    // subtitle, typed with a cursor
+    let subtitle = "groceries in your terminal";
+    let mut l = Line::new();
+    if f >= SUBTITLE_START {
+        let n = (f - SUBTITLE_START) * 3;
+        text(&mut l, "▸ ", &gradient(0.0, false));
+        text(&mut l, &typed(subtitle, n), &format!("1;{}", ink(LIGHT)));
+        if n < subtitle.chars().count() {
+            text(&mut l, "▌", &gradient(0.3, false));
+        }
+    }
+    lines.push(l);
+    lines.push(Line::new());
+
+    // boot log: "[ .. ]" while a line types, then "[ ok ]"
+    for (i, (label, value)) in info.lines().iter().enumerate() {
+        let mut l = Line::new();
+        let start = BOOT_START + i * BOOT_STEP;
+        if f >= start {
+            let full = format!("{label:<9}{value}");
+            let n = (f - start) * 14;
+            let done = n >= full.chars().count();
+            text(&mut l, "[ ", &ink(GREY));
+            if done {
+                text(&mut l, "ok", &format!("1;{}", ink(GREEN)));
+            } else {
+                text(&mut l, "..", &ink(AMBER));
+            }
+            text(&mut l, " ] ", &ink(GREY));
+            let shown = typed(&full, n);
+            let lab = typed(&shown, 9);
+            let val: String = shown.chars().skip(9).collect();
+            text(&mut l, &lab, &ink(GREY));
+            text(&mut l, &val, &ink(LIGHT));
+        }
+        lines.push(l);
+    }
+    lines.push(Line::new());
+
+    // progress bar
+    let mut l = Line::new();
+    if f >= BAR_START {
+        let p = ((f - BAR_START) as f32 / (BAR_END - BAR_START) as f32).min(1.0);
+        let filled = (p * BAR_WIDTH as f32).round() as usize;
+        for i in 0..BAR_WIDTH {
+            let t = i as f32 / BAR_WIDTH as f32;
+            let style = if i < filled { gradient(t, false) } else { ink((45, 52, 64)) };
+            text(&mut l, "━", &style);
+        }
+        if p >= 1.0 {
+            text(&mut l, " ready", &format!("1;{}", ink(GREEN)));
         } else {
-            (margin as usize + cart_w.max(text_w), cart.len() + 1 + text.len(), margin, cart.len() as isize + 1)
-        };
-        let mut cv = Canvas::new(w, h);
-        let ox = margin + self.cart_x;
-
-        // the cart
-        let wheel_rows = cart.len().saturating_sub(2);
-        for (y, row) in cart.iter().enumerate() {
-            for (x, ch) in row.chars().enumerate() {
-                let ch = match ch {
-                    '.' if self.wheels_turned && y >= wheel_rows => '\'',
-                    ch => ch,
-                };
-                if ch != ' ' {
-                    let x = ox + x as isize;
-                    cv.put(x, y as isize, ch, &cart_style(ch, self.glint.map(|g| g + margin as f32), x));
-                }
-            }
+            text(&mut l, &format!(" {:>3}%", (p * 100.0) as u32), &ink(GREY));
         }
-        // groceries
-        for ((col, glyphs, (r, g, b)), bottom) in GROCERIES.iter().zip(&self.groceries) {
-            let Some(bottom) = bottom else { continue };
-            let n = glyphs.chars().count() as isize;
-            for (i, ch) in glyphs.chars().enumerate() {
-                let y = bottom.round() as isize - (n - 1 - i as isize);
-                cv.put(ox + col, y, ch, &rgb(*r, *g, *b));
-            }
-        }
-        // text, typed
-        let top = if side_by_side { (h.saturating_sub(text.len()) / 2) as isize } else { 0 };
-        for (j, (line, shown)) in text.iter().zip(&self.text).enumerate() {
-            let mut x = text_x;
-            let mut left = *shown;
-            for (s, style) in line {
-                let n = cv.text(x, text_y + top + j as isize, s, style, left);
-                x += n as isize;
-                left -= n;
-            }
-            // a cursor block while typing
-            let full: usize = line.iter().map(|(s, _)| s.chars().count()).sum();
-            if *shown > 0 && *shown < full {
-                cv.put(x, text_y + top + j as isize, '▌', BLUE);
-            }
-        }
-        cv.lines()
     }
+    lines.push(l);
+    lines.push(Line::new());
+
+    // the notice
+    for s in ["Unofficial solo project: not made,", "maintained or sponsored by Albert Heijn"] {
+        let mut l = Line::new();
+        if f >= NOTICE_START {
+            text(&mut l, s, &ink(GREY));
+        }
+        lines.push(l);
+    }
+    lines.iter().map(render).collect()
 }
 
-fn fits_side_by_side() -> bool {
-    let cart_w = cart_rows().first().map(|r| r.chars().count()).unwrap_or(0);
-    2 + cart_w + 2 + text_width(&text_lines()) <= ui::term_width()
+/// A line of cells as text with colour codes (none without colour).
+fn render(line: &Line) -> String {
+    let colour = ui::color_enabled();
+    let mut out = String::new();
+    let mut cur = "";
+    for (ch, style) in line {
+        if colour && style != cur {
+            out += "\x1b[0m";
+            if !style.is_empty() {
+                out += &format!("\x1b[{style}m");
+            }
+            cur = style;
+        }
+        out.push(*ch);
+    }
+    if colour && !cur.is_empty() {
+        out += "\x1b[0m";
+    }
+    out.trim_end().to_string()
 }
 
-/// The static banner (the animation's last frame).
+fn logo_width() -> usize {
+    logo().first().map(Vec::len).unwrap_or(0)
+}
+
+/// Columns the screen needs: the logo, or the longest log line.
+fn needed_width(info: &Info) -> usize {
+    let log = info.lines().iter().map(|(_, v)| 7 + 9 + v.chars().count()).max().unwrap_or(0);
+    logo_width().max(log).max(BAR_WIDTH + 7)
+}
+
+/// The finished welcome screen, for when there's no animation.
 pub fn welcome() -> String {
+    let info = Info::now();
+    let compact = needed_width(&info) + 2 > ui::term_width();
     let mut out = String::from("\n");
-    for l in Scene::done().draw(fits_side_by_side()) {
-        out += &l;
-        out.push('\n');
+    for l in frame(LAST_FRAME, &info, compact) {
+        out += &format!(" {l}\n");
     }
     out.push('\n');
     out
@@ -284,16 +288,58 @@ pub fn welcome() -> String {
 // ------------------------------------------------------------------------- playing
 
 /// Animate only on a real, coloured terminal with room for it, unless AH_NO_SPLASH is set.
-fn animate() -> bool {
-    let tall = terminal::size().map(|(_, h)| h as usize > cart_rows().len() + 4).unwrap_or(false);
+fn animate(info: &Info) -> bool {
+    let (w, h) = terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((0, 0));
     ui::color_enabled()
         && std::io::stdin().is_terminal()
         && std::env::var_os("AH_NO_SPLASH").is_none()
-        && fits_side_by_side()
-        && tall
+        && w >= needed_width(info) + 2
+        && h > frame(0, info, false).len() + 2
 }
 
-/// Raw mode and a hidden cursor while the animation runs.
+/// How the animation ended.
+#[derive(PartialEq)]
+enum End {
+    Played,
+    /// A key skipped the rest.
+    Skipped,
+    /// Ctrl-C or q: don't open the app.
+    Quit,
+}
+
+/// Wait up to `d` for a key press (it's swallowed).
+fn key_within(d: Duration) -> Option<End> {
+    if !event::poll(d).unwrap_or(false) {
+        return None;
+    }
+    match event::read() {
+        Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+            let quit = k.code == KeyCode::Char('q')
+                || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL));
+            Some(if quit { End::Quit } else { End::Skipped })
+        }
+        _ => None,
+    }
+}
+
+/// Step through the frames, calling `show` for each.
+fn run_frames(mut show: impl FnMut(usize)) -> End {
+    let started = Instant::now();
+    let mut f = 0;
+    loop {
+        show(f);
+        if f >= LAST_FRAME {
+            return End::Played;
+        }
+        let next = started + FRAME * (f as u32 + 1);
+        if let Some(end) = key_within(next.saturating_duration_since(Instant::now())) {
+            return end;
+        }
+        f = ((started.elapsed().as_millis() / FRAME.as_millis()) as usize).max(f + 1).min(LAST_FRAME);
+    }
+}
+
+/// Raw mode and a hidden cursor while the animation runs (`ah splash`).
 struct Raw;
 
 impl Drop for Raw {
@@ -303,138 +349,125 @@ impl Drop for Raw {
     }
 }
 
-/// Play the animation (or just print the banner); ends with the banner on screen.
+/// Play the animation in place, in the normal screen (`ah splash`), or print the finished screen.
 pub fn play() {
-    if !animate() || terminal::enable_raw_mode().is_err() {
+    let info = Info::now();
+    if !animate(&info) || terminal::enable_raw_mode().is_err() {
         print!("{}", welcome());
         return;
     }
     let _raw = Raw;
     let mut out = std::io::stdout();
     let _ = execute!(out, cursor::Hide);
-    let cart_w = cart_rows().first().map(|r| r.chars().count()).unwrap_or(0);
-    let h = Scene::done().draw(true).len();
+    let h = frame(0, &info, false).len();
     // make room, then draw every frame over the same lines
     let _ = write!(out, "\r\n{}\x1b[{}A", "\r\n".repeat(h), h);
-    let started = Instant::now();
-    let mut f = 0;
-    loop {
-        let frame = Scene::at(f, cart_w).draw(true);
-        let mut s = String::from("\r");
-        for (i, l) in frame.iter().enumerate() {
-            if i > 0 {
-                s += "\r\n";
-            }
+    let draw = |f: usize| {
+        let mut s = String::new();
+        for (i, l) in frame(f, &info, false).iter().enumerate() {
+            s += if i == 0 { "\r " } else { "\r\n " };
             s += l;
             s += "\x1b[K";
         }
-        if f < LAST_FRAME {
-            s += &format!("\x1b[{}A\r", h - 1);
-        }
+        s += &format!("\x1b[{}A\r", h - 1);
+        let mut out = std::io::stdout();
         let _ = out.write_all(s.as_bytes());
         let _ = out.flush();
-        if f >= LAST_FRAME {
-            break;
-        }
-        // wait for the next frame; a key skips to the end (and is swallowed)
-        let next = started + FRAME * (f as u32 + 1);
-        if event::poll(next.saturating_duration_since(Instant::now())).unwrap_or(false)
-            && let Ok(Event::Key(k)) = event::read()
-            && k.kind == KeyEventKind::Press
-        {
-            f = LAST_FRAME;
-            continue;
-        }
-        f = ((started.elapsed().as_millis() / FRAME.as_millis()) as usize).max(f + 1).min(LAST_FRAME);
+    };
+    if run_frames(draw) != End::Played {
+        draw(LAST_FRAME);
     }
-    let _ = write!(out, "\r\n\r\n");
+    let _ = write!(out, "\x1b[{}B\r\n\r\n", h - 1);
     let _ = out.flush();
 }
 
 /// Play the animation centred on the full screen (the app's alternate screen, already in raw mode), then
-/// hold the last frame for a moment. Any key skips it.
-pub fn play_fullscreen() {
-    if !animate() {
-        return;
+/// hold the finished screen for a moment. Any key skips it; false when it was Ctrl-C or q (quit instead).
+pub fn play_fullscreen() -> bool {
+    let info = Info::now();
+    if !animate(&info) {
+        return true;
     }
-    let cart_w = cart_rows().first().map(|r| r.chars().count()).unwrap_or(0);
-    let done = Scene::done().draw(true);
     let (w, h) = terminal::size().map(|(w, h)| (w as usize, h as usize)).unwrap_or((80, 24));
-    let top = h.saturating_sub(done.len()) / 2;
-    let left = " ".repeat(w.saturating_sub(done.iter().map(|l| ui::width(l)).max().unwrap_or(0)) / 2);
+    let height = frame(0, &info, false).len();
+    let top = h.saturating_sub(height) / 2;
+    let left = " ".repeat(w.saturating_sub(needed_width(&info)) / 2);
     let show = |f: usize| {
         let mut lines = vec![String::new(); top];
-        lines.extend(Scene::at(f, cart_w).draw(true).into_iter().map(|l| format!("{left}{l}")));
+        lines.extend(frame(f, &info, false).into_iter().map(|l| format!("{left}{l}")));
         crate::tui::draw(&lines);
     };
-    let key_within = |d: std::time::Duration| {
-        event::poll(d).unwrap_or(false) && matches!(event::read(), Ok(Event::Key(k)) if k.kind == KeyEventKind::Press)
-    };
-    let started = Instant::now();
-    let mut f = 0;
-    while f < LAST_FRAME {
-        show(f);
-        let next = started + FRAME * (f as u32 + 1);
-        if key_within(next.saturating_duration_since(Instant::now())) {
-            return;
-        }
-        f = ((started.elapsed().as_millis() / FRAME.as_millis()) as usize).max(f + 1).min(LAST_FRAME);
+    match run_frames(show) {
+        End::Played => key_within(HOLD) != Some(End::Quit),
+        End::Skipped => true,
+        End::Quit => false,
     }
-    show(LAST_FRAME);
-    key_within(std::time::Duration::from_millis(900));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn plain(lines: Vec<String>) -> Vec<String> {
-        lines.iter().map(|l| ui::strip(l)).collect()
+    fn info() -> Info {
+        Info { version: "9.9.9".into(), session: "anonymous".into(), cache: 42, week: "21 dec – 27 dec".into() }
+    }
+
+    fn plain(f: usize, compact: bool) -> Vec<String> {
+        frame(f, &info(), compact).iter().map(|l| ui::strip(l)).collect()
     }
 
     #[test]
-    fn cart_is_trimmed_and_rectangular() {
-        let rows = cart_rows();
-        assert!(rows.len() >= 5);
-        assert!(rows.iter().all(|r| r.chars().count() == rows[0].chars().count()));
-        assert!(rows.iter().any(|r| !r.starts_with(' ')), "common indent removed");
+    fn glyphs_are_rectangular() {
+        for g in GLYPHS {
+            let w = g[0].chars().count();
+            assert!(g.iter().all(|r| r.chars().count() == w), "every row of a letter has the same width");
+        }
+        assert!(logo().iter().all(|r| r.len() == logo_width()));
     }
 
     #[test]
-    fn welcome_says_it_is_unofficial() {
-        let w = ui::strip(&welcome());
-        assert!(w.contains("Unofficial solo project"));
-        assert!(w.contains("sponsored by Albert Heijn"));
-        assert!(w.contains("ah-cli"));
-        assert!(w.contains("Ctrl-C quits"), "no text lines dropped");
-    }
-
-    #[test]
-    fn both_layouts_show_everything() {
-        for side in [true, false] {
-            let all = plain(Scene::done().draw(side)).join("\n");
-            assert!(all.contains("all keys"));
-            assert!(all.contains("▮") && all.contains("◆"), "groceries in the basket");
-            assert!(all.contains("++++"));
+    fn the_finished_screen_shows_everything() {
+        let done = plain(LAST_FRAME, false);
+        let all = done.join("\n");
+        for want in ["groceries in your terminal", "[ ok ] version", "ah-cli 9.9.9", "42 answers on disk", "21 dec – 27 dec", "ready"] {
+            assert!(all.contains(want), "missing {want:?}");
+        }
+        assert!(all.contains("Unofficial solo project") && all.contains("sponsored by Albert Heijn"));
+        for (row, chars) in logo().iter().enumerate() {
+            let want: String = chars.iter().collect();
+            assert_eq!(done[row], want.trim_end(), "logo row {row}");
         }
     }
 
     #[test]
-    fn animation_starts_empty_and_ends_on_the_banner() {
-        let cart_w = cart_rows()[0].chars().count();
-        let first = plain(Scene::at(0, cart_w).draw(true));
-        assert!(first.iter().all(|l| !l.contains("ah-cli")), "no text yet");
-        assert!(first.iter().all(|l| !l.contains('+')), "cart still off screen");
-        assert_eq!(Scene::at(LAST_FRAME, cart_w).draw(true), Scene::done().draw(true));
-        // every frame has the same height, so frames overwrite each other cleanly
-        let h = Scene::done().draw(true).len();
-        assert!((0..=LAST_FRAME).all(|f| Scene::at(f, cart_w).draw(true).len() == h));
+    fn the_logo_decrypts_out_of_noise() {
+        let first = plain(0, false);
+        assert!(!first[..LOGO_ROWS].iter().any(|r| r.contains('█')), "no letters yet in the first frame");
+        let locked = plain(DECRYPT_END, false);
+        let done = plain(LAST_FRAME, false);
+        assert_eq!(locked[..LOGO_ROWS], done[..LOGO_ROWS], "every letter has locked by DECRYPT_END");
+        let middle = plain(DECRYPT_END / 2, false).join("");
+        assert!(middle.chars().any(|c| c.is_ascii() && NOISE.contains(&(c as u8))), "noise while decrypting");
     }
 
     #[test]
-    fn groceries_land_on_the_rim() {
-        let cart_w = cart_rows()[0].chars().count();
-        let s = Scene::at(LAST_FRAME - 1, cart_w);
-        assert!(s.groceries.iter().all(|g| *g == Some(REST_ROW as f32)));
+    fn frames_keep_their_height_and_repeat() {
+        let h = plain(0, false).len();
+        assert!((0..=LAST_FRAME).all(|f| plain(f, false).len() == h), "the animation redraws in place");
+        assert_eq!(plain(7, false), plain(7, false), "the same on every run");
+        assert_eq!(plain(LAST_FRAME, true).len(), h - LOGO_ROWS + 1);
+    }
+
+    #[test]
+    fn the_log_types_before_it_says_ok() {
+        let typing = plain(BOOT_START, false).join("\n");
+        assert!(typing.contains("[ .. ]") && !typing.contains("[ ok ]"));
+        assert_eq!(plain(LAST_FRAME, false).iter().filter(|l| l.starts_with("[ ok ]")).count(), 4);
+    }
+
+    #[test]
+    fn compact_screen_keeps_the_notice() {
+        let all = plain(LAST_FRAME, true).join("\n");
+        assert!(all.contains("ah-cli") && all.contains("sponsored by Albert Heijn") && !all.contains('█'));
     }
 }

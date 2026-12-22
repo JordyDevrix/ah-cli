@@ -223,6 +223,11 @@ fn disk_dir() -> PathBuf {
     api::cache_dir().join("api")
 }
 
+/// How many answers are cached on disk (for the welcome screen).
+pub fn disk_entries() -> usize {
+    std::fs::read_dir(disk_dir()).map(|d| d.filter_map(Result::ok).count()).unwrap_or(0)
+}
+
 /// FNV-1a: a stable file name for a key (std's hasher may change between Rust versions).
 fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))

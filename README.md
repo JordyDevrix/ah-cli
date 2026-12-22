@@ -41,7 +41,7 @@ cargo test        # unit tests plus end-to-end tests of the binary; no network o
 `src/api.rs` HTTP/GraphQL client · `src/ui.rs` tables, panels, colours · `src/commands.rs` search, product,
 bonus, cart, card · `src/tui.rs` full-screen views · `src/login.rs` · `src/complete.rs` shell completion ·
 `src/app.rs` the full-screen app · `src/splash.rs` welcome animation · `src/barcode.rs` EAN-13 · `src/main.rs` CLI definition.
-The welcome banner is `ascii-banner.txt` (original art), compiled in with `include_str!`. See
+The welcome screen is drawn in `src/splash.rs` (original lettering of the name, no AH artwork). See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together.
 
 ## Usage

@@ -34,7 +34,7 @@ renders in the terminal, and keeps a few small files in the user's own config an
 | `tui.rs` | The views themselves: product lists, offers, categories, the cart, the product picker, the product page and the Bonuskaart, and the frame they are drawn in. Every view returns how it was left (`Exit`: back, quit, or another view), so `app.rs` decides where to go next. Owns raw mode and the alternate screen, restored on drop (also when panicking). |
 | `ui.rs` | Rendering without I/O: colours (with 256-colour fallback and `NO_COLOR`), tables that fit the terminal, panels, title bars, key labels, prices in Dutch notation. |
 | `shell.rs` | Whether stdin and stdout are a terminal, and a plain one-line prompt (for `cart clear`). |
-| `splash.rs` | The welcome banner and its short animation (a small character canvas rendered frame by frame). |
+| `splash.rs` | The welcome screen: the name decrypting out of noise, then a boot log of local state (version, login, cached answers, bonus week). Frames are pure functions of the frame number, so they are tested without a terminal. |
 | `barcode.rs` | EAN-13 encoding and drawing with block characters. Pure functions, fully unit-tested. |
 | `login.rs` | The login flow: opens AH's login page and receives the `appie://login-exit?code=…` redirect through a small URL handler it registers (Linux: a hidden `.desktop` entry; macOS: a tiny AppleScript app). Pasting the code works too. |
 | `complete.rs` | Dynamic shell completion (product words, category ids, cart items) and `ah completion --install`; disk caches for category lists. |
@@ -129,7 +129,7 @@ puts it on the `PATH` and installs shell completion; it is safe to run again. Te
   size limits, disk entries checking their key), login-code parsing, URL and percent encoding, product field helpers,
   prices in Dutch notation, colour conversion, text width and truncation, quantity parsing (`2x melk`), cart
   matching, sorting and paging, the search keys, the search throttle (including a
-  simulated slow typist), the title bar and key labels, the banner and every frame of its animation, and the
+  simulated slow typist), the title bar and key labels, the welcome screen and every frame of its animation, and the
   barcode (code tables checked against the EAN-13 rules, every first digit encoded and decoded back again).
 - **End-to-end tests** (`tests/cli.rs`) run the real binary with its home, config and cache directories pointed
   at a temporary directory: help and version, the disclaimer in `--help`, argument errors, completion scripts,

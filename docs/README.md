@@ -29,7 +29,7 @@ before using or reviewing it, including people at Albert Heijn or Ahold Delhaize
   Measured: repeating six common commands sends no requests at all. See
   [Use of the AH API](API_USAGE.md#how-many-requests).
 - **No AH code, documents or artwork.** The API was mapped from the outside. The app was not decompiled. The
-  repository contains no AH logo, and the banner is original art.
+  repository contains no AH logo, and the welcome screen is original lettering of the project's name.
 - **No password handling.** You log in on AH's own website. ah-cli only receives the one-time login code that
   AH's site hands to the app, then exchanges it for tokens, which stay on your machine.
 - **Open source under the AGPL-3.0-or-later**, with attribution terms; see [LICENSE](../LICENSE) and

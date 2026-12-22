@@ -127,14 +127,18 @@ first digit is encoded and then decoded back again.
 
 ## 7. An animated welcome that stays out of the way (December 2026)
 
-**Choice.** A ~1.3 s animation when the app starts (`ah` with no arguments), centred on the screen, with the
-last frame held for under a second.
+**Choice.** A ~1.2 s animation when the app starts (`ah` with no arguments), centred on the screen, with the
+last frame held for under a second. The first version rolled the shopping cart of decision 6 across the
+screen. It was replaced by a more technical look: "AH-CLI" in a block font decrypts out of hex noise in a
+cyan-to-violet gradient, then a short boot log types out real local state (version and licence, logged in or
+not, how many answers are cached, the bonus week). The log reads only local files and sends no requests.
+It reports facts, not made-up checks.
 
 **Why.** A small touch of character for a tool people open often, kept polite:
 
-- Any key skips it, and the key isn't passed on to the app.
+- Any key skips it, and the key isn't passed on to the app; Ctrl-C or q quits instead of opening it.
 - `AH_NO_SPLASH=1` turns it off.
-- It only plays in a colour terminal that is large enough. Otherwise the static banner appears.
+- It only plays in a colour terminal that is large enough. Otherwise the app opens straight away.
 - Every frame has the same height, so it redraws in place without scrolling.
 - The terminal is always restored, even on a panic.
 
