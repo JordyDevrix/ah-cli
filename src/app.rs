@@ -126,17 +126,30 @@ static ACCOUNT: Mutex<Option<String>> = Mutex::new(None);
 /// The cart summary from when the app started, until a cart is seen.
 static CART: Mutex<Option<Value>> = Mutex::new(None);
 
+/// The header's account name and cart are being fetched.
+static INFO_LOADING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the header is still waiting for the account name and cart (views redraw meanwhile).
+pub fn info_loading() -> bool {
+    INFO_LOADING.load(Ordering::Relaxed)
+}
+
+/// Fetch the account name and the cart for the header, in the background: the app is usable meanwhile.
 fn refresh_info() {
-    let name = if api::is_logged_in() {
-        api::member().map(|m| {
-            let n = api::member_name(&m);
-            if n.is_empty() { m["id"].to_string() } else { n }
-        })
-    } else {
-        None
-    };
-    *ACCOUNT.lock().unwrap() = name;
-    *CART.lock().unwrap() = api::basket_summary(4.0).ok();
+    INFO_LOADING.store(true, Ordering::Relaxed);
+    std::thread::spawn(|| {
+        let name = if api::is_logged_in() {
+            api::member().map(|m| {
+                let n = api::member_name(&m);
+                if n.is_empty() { m["id"].to_string() } else { n }
+            })
+        } else {
+            None
+        };
+        *ACCOUNT.lock().unwrap_or_else(|e| e.into_inner()) = name;
+        *CART.lock().unwrap_or_else(|e| e.into_inner()) = api::basket_summary(4.0).ok();
+        INFO_LOADING.store(false, Ordering::Relaxed);
+    });
 }
 
 // ------------------------------------------------------------------------- breadcrumbs
@@ -362,6 +375,13 @@ fn parse_command(line: &str) -> Result<Global, String> {
     }
 }
 
+/// What `:add …` asks to add, if the line is one.
+fn add_request(line: &str) -> Option<String> {
+    let line = line.trim().trim_start_matches(':');
+    let (word, rest) = line.split_once(' ')?;
+    (matches!(word, "a" | "add") && !rest.trim().is_empty()).then(|| rest.trim().to_string())
+}
+
 /// `:add 2x melk, kaas`: the best match for each, added to the cart.
 fn add(text: &str) -> String {
     let mut done = vec![];
@@ -407,6 +427,9 @@ fn command(status: &mut dyn FnMut(&str)) -> Global {
     }
     if text.trim() == "refresh" {
         return Global::Exit(Exit::Refresh);
+    }
+    if let Some(what) = add_request(&text) {
+        return Global::Msg(tui::wait("Adding to the cart…", status, move || add(&what)));
     }
     match parse_command(&text) {
         Ok(Global::Msg(m)) => Global::Msg(m),
@@ -544,8 +567,12 @@ fn open(view: &View) -> Exit {
                 .starting_at(start.page)
                 .run()
         }
-        View::Offers(filter) => match commands::load_offers(filter) {
-            Ok(segs) => {
+        View::Offers(filter) => match tui::loading("Offers", "Loading offers…", {
+            let filter = filter.clone();
+            move || commands::load_offers(&filter)
+        }) {
+            None => Exit::Back,
+            Some(Ok(segs)) => {
                 let title = match (filter.mine, filter.text.is_empty()) {
                     (true, _) => "Your offers this week".to_string(),
                     (false, true) => "Offers this week".to_string(),
@@ -553,7 +580,7 @@ fn open(view: &View) -> Exit {
                 };
                 List::new(title, Pages::list(segs, tui::list_rows()), Mode::Offers { mine: filter.mine }).run()
             }
-            Err(e) => tui::message(if filter.mine { "Your offers" } else { "Offers" }, &c(format!("✗ {e}"), RED)),
+            Some(Err(e)) => tui::message(if filter.mine { "Your offers" } else { "Offers" }, &c(format!("✗ {e}"), RED)),
         },
         View::Bought => {
             if !api::is_logged_in() {
@@ -572,17 +599,20 @@ fn open(view: &View) -> Exit {
             } else {
                 text.clone()
             };
-            match api::recipe_search(&text, 0, commands::RECIPE_BATCH) {
-                Ok((items, total)) => {
+            let find = text.clone();
+            match tui::loading("Recipes", "Finding recipes…", move || api::recipe_search(&find, 0, commands::RECIPE_BATCH)) {
+                None => Exit::Back,
+                Some(Ok((items, total))) => {
                     let more = if total > items.len() as u64 { format!("  (the first {} of {total})", items.len()) } else { String::new() };
                     List::new(format!("Recipes: “{text}”{more}"), Pages::list(items, tui::list_rows()), Mode::Recipes).run()
                 }
-                Err(e) => tui::message("Recipes", &c(format!("✗ {e}"), RED)),
+                Some(Err(e)) => tui::message("Recipes", &c(format!("✗ {e}"), RED)),
             }
         }
-        View::Recipe(id) => match api::recipe(*id) {
-            Ok(r) => tui::show_recipe(&r),
-            Err(e) => tui::message("Recipe", &c(format!("✗ {e}"), RED)),
+        View::Recipe(id) => match tui::loading("Recipe", "Loading recipe…", { let id = *id; move || api::recipe(id) }) {
+            None => Exit::Back,
+            Some(Ok(r)) => tui::show_recipe(&r),
+            Some(Err(e)) => tui::message("Recipe", &c(format!("✗ {e}"), RED)),
         },
         View::Map(focus, place) => crate::map::run(*focus, place),
         View::Stores(pc) => {
@@ -597,16 +627,22 @@ fn open(view: &View) -> Exit {
             api::save_postal_code(&pc);
             tui::stores_view(&pc)
         }
-        View::Cart => match api::basket() {
-            Ok(b) => {
+        View::Cart => match tui::loading("Cart", "Loading cart…", api::basket) {
+            None => Exit::Back,
+            Some(Ok(b)) => {
                 let title = if api::is_logged_in() { "Your cart" } else { "Cart (anonymous: press 6 to log in)" };
                 let items = b["items"].as_array().cloned().unwrap_or_default();
                 List::new(title, Pages::list(items, tui::cart_rows()), Mode::Cart { basket: b }).run()
             }
-            Err(e) => tui::message("Cart", &c(format!("✗ {e}"), RED)),
+            Some(Err(e)) => tui::message("Cart", &c(format!("✗ {e}"), RED)),
         },
         View::Categories(q) => {
-            let cats = if q.is_empty() { complete::cached_categories() } else { api::categories(q).unwrap_or_default() };
+            let find = q.clone();
+            let Some(cats) = tui::loading("Categories", "Loading categories…", move || {
+                if find.is_empty() { complete::cached_categories() } else { api::categories(&find).unwrap_or_default() }
+            }) else {
+                return Exit::Back;
+            };
             let mut items: Vec<Value> = cats.iter().map(|c| json!({"id": c.id, "name": c.name, "count": c.count})).collect();
             items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
             let title = if q.is_empty() { "Categories".to_string() } else { format!("Categories for “{q}”") };
@@ -615,7 +651,10 @@ fn open(view: &View) -> Exit {
         View::Card(known) => {
             let card = match known {
                 Some(k) => Ok(k.clone()),
-                None => commands::card_number(None).map(|(digits, note)| (digits, note.to_string())),
+                None => match tui::loading("Bonuskaart", "Loading your card…", || commands::card_number(None)) {
+                    Some(card) => card.map(|(digits, note)| (digits, note.to_string())),
+                    None => return Exit::Back,
+                },
             };
             match card {
                 Ok((digits, note)) => tui::show_card(&digits, &note),
@@ -631,9 +670,10 @@ fn open(view: &View) -> Exit {
             }
         }
         View::Account => account(),
-        View::Product(id) => match api::product(*id) {
-            Some(p) => tui::show_product(&p),
-            None => tui::message("Product", &c(format!("✗ No product with id {id}"), RED)),
+        View::Product(id) => match tui::loading("Product", "Loading…", { let id = *id; move || api::product(id) }) {
+            None => Exit::Back,
+            Some(Some(p)) => tui::show_product(&p),
+            Some(None) => tui::message("Product", &c(format!("✗ No product with id {id}"), RED)),
         },
     }
 }
@@ -667,7 +707,8 @@ fn home() -> Exit {
             &msg,
             &[("↑↓", "select"), ("Enter", "open"), ("1–9 m", "jump"), (":", "command"), ("?", "help"), ("q", "quit")],
         );
-        let k = tui::next_key();
+        // the cart in the menu fills in when the header's fetch is done
+        let Some(k) = tui::next_key_within(info_loading().then_some(crate::job::TICK)) else { continue };
         msg.clear();
         let mut status = |s: &str| tui::screen(&c("Home", BOLD), "", body.clone(), s, &[]);
         if let Some(g) = global_key(&k, &mut status) {
@@ -711,7 +752,7 @@ fn account() -> Exit {
         }
         let keys: &[(&str, &str)] = if logged_in { &[("o", "log out"), ("Esc", "back")] } else { &[("l", "log in"), ("Esc", "back")] };
         tui::screen(&c("Account", BOLD), "", body.clone(), &msg, keys);
-        let k = tui::next_key();
+        let Some(k) = tui::next_key_within(info_loading().then_some(crate::job::TICK)) else { continue };
         msg.clear();
         let mut status = |s: &str| tui::screen(&c("Account", BOLD), "", body.clone(), s, &[]);
         if let Some(g) = global_key(&k, &mut status) {

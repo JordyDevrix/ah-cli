@@ -9,6 +9,7 @@ mod barcode;
 mod cache;
 mod commands;
 mod complete;
+mod job;
 mod login;
 mod shell;
 mod splash;

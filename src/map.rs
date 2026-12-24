@@ -694,10 +694,10 @@ impl Drop for Mouse {
 
 /// The store map, centred on store `focus` when given, or at the first thing `place` finds.
 pub fn run(focus: Option<u64>, place: &str) -> Exit {
-    tui::screen(&c("Store map", BOLD), "", vec![String::new(), format!(" {}", c("Loading the stores…", DIM))], "", &[]);
-    let values = match api::all_stores() {
-        Ok(v) => v,
-        Err(e) => return tui::message("Store map", &c(format!("✗ {e}"), RED)),
+    let values = match tui::loading("Store map", "Loading the stores…", api::all_stores) {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => return tui::message("Store map", &c(format!("✗ {e}"), RED)),
+        None => return Exit::Back,
     };
     let now = api::now();
     let stores = stores_from(values);

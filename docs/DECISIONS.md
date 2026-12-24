@@ -4,6 +4,29 @@ Each entry gives the choice, the reason, and the alternatives that were consider
 
 ---
 
+## 19. Requests run beside the keys, not in their way (December 2026)
+
+**Choice.** In the full-screen app, requests to AH run on their own thread (`job.rs`) while the view keeps
+drawing and reading keys. A list fetches its pages that way, `+` and `-` are sent that way, and the header's
+account name and cart load that way at startup. Opening something that has to wait for AH (a view, an offer, a
+recipe, a product) shows a turning spinner: Esc cancels it, and other keys pressed meanwhile are played back
+afterwards. A cart change can't be called back once it's sent, so it can't be cancelled; it shows the spinner
+until AH has it. A list sends one request at a time: what's asked for while one runs (more typing, another page)
+waits for it, and only the newest wish goes out.
+
+**Why.** Each request used to block the key loop. On a slow connection (a phone's hotspot, a train) a search
+after a pause took 5–10 s: ureq closes idle connections after 15 s and AH's DNS answers expire within 20 s, so
+DNS, TCP, TLS and the request each cost a round trip. Measured at 1.3 s per round trip: one key press took
+7.5 s to appear before this, and 10 ms after.
+
+**Also.** `+` no longer reads the cart before it shows anything. When the cart wasn't seen in the last 20 seconds,
+the press is kept as "one more", and the sum is made with the cart read when the change is sent: the same
+requests as before, only later. Refreshing the login token is serialized, because two threads refreshing at once
+would both spend the same refresh token.
+
+**Rejected.** An async runtime: a few threads do it, without changing `api.rs`. Keeping connections open longer
+(`max_idle_age`): it helps only after short pauses, and the screen would still freeze for every request.
+
 ## 18. ah updates itself (December 2026)
 
 **Choice.** In a terminal, ah looks for a new release at most once a day and installs it unless the user turned
@@ -333,7 +356,8 @@ respected.
 
 ## 1. One small native binary, no server (December 2026)
 
-**Choice.** Rust, a blocking HTTP client with rustls, and no async runtime or background process. All data
+**Choice.** Rust, a blocking HTTP client with rustls, and no async runtime or background process (the app runs
+requests on plain threads beside the keys, see [decision 19](#19-requests-run-beside-the-keys-not-in-their-way-december-2026)). All data
 stays between the user's machine and AH.
 
 **Why.** Easy to install (`install.sh` or `cargo install`) and quick to start. There is nothing to host, so

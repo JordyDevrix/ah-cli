@@ -2,7 +2,9 @@
 //!
 //! ↑/↓ select (and move across pages), ←/→ page, Enter details, plus per-list actions.
 
+use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ use serde_json::Value;
 use crate::api::{self, SearchParams};
 use crate::app::{self, Crumb, Global, View};
 use crate::commands::{self, Pages};
+use crate::job::{self, Job};
 use crate::ui::{self, BLUE, BOLD, BORDER, DIM, GREEN, RED, c};
 use crate::Sort;
 
@@ -76,8 +79,18 @@ pub fn next_key() -> KeyEvent {
     next_key_within(None).unwrap_or(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE))
 }
 
+/// Keys pressed while something loaded, for whatever comes next (type-ahead).
+static TYPED_AHEAD: Mutex<VecDeque<KeyEvent>> = Mutex::new(VecDeque::new());
+
+fn typed_ahead() -> std::sync::MutexGuard<'static, VecDeque<KeyEvent>> {
+    TYPED_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The next key press, or None when `timeout` passes first.
-fn next_key_within(timeout: Option<Duration>) -> Option<KeyEvent> {
+pub fn next_key_within(timeout: Option<Duration>) -> Option<KeyEvent> {
+    if let Some(k) = typed_ahead().pop_front() {
+        return Some(k);
+    }
     let deadline = timeout.map(|d| Instant::now() + d);
     loop {
         if let Some(dl) = deadline {
@@ -92,6 +105,65 @@ fn next_key_within(timeout: Option<Duration>) -> Option<KeyEvent> {
             Err(_) => return Some(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
         }
     }
+}
+
+// ------------------------------------------------------------------------- waiting for AH
+
+/// Run `f` (a request) on its own thread while the screen stays alive: `redraw` shows a turning spinner
+/// with `label` in the status line. Esc or Ctrl-C cancels: None, and the answer is dropped when it comes.
+/// Other keys pressed meanwhile are kept for what comes next.
+pub fn busy<T: Send + 'static>(label: &str, redraw: &mut dyn FnMut(&str), f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let mut job = Job::start(f);
+    if let Some(v) = job.done_within(job::QUICK) {
+        return Some(v);
+    }
+    loop {
+        redraw(&format!("{}  {}", job.status(label), c("Esc cancels", DIM)));
+        if event::poll(job::TICK).unwrap_or(false) {
+            match event::read() {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+                    let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if k.code == KeyCode::Esc || ctrl_c {
+                        typed_ahead().clear();
+                        return None;
+                    }
+                    typed_ahead().push_back(k);
+                }
+                _ => {} // a resize: the next redraw fits it
+            }
+        }
+        if let Some(v) = job.done() {
+            return Some(v);
+        }
+    }
+}
+
+/// Like `busy`, for what can't be called back once sent (cart changes): no cancelling, and keys stay
+/// where they are until it's done. The spinner still turns.
+pub fn wait<T: Send + 'static>(label: &str, redraw: &mut dyn FnMut(&str), f: impl FnOnce() -> T + Send + 'static) -> T {
+    let mut job = Job::start(f);
+    if let Some(v) = job.done_within(job::QUICK) {
+        return v;
+    }
+    loop {
+        redraw(&job.status(label));
+        if let Some(v) = job.done_within(job::TICK) {
+            return v;
+        }
+    }
+}
+
+/// `busy` for opening a view: an empty frame titled `title` with the spinner in it until `f` is done.
+pub fn loading<T: Send + 'static>(title: &str, label: &str, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let title = c(title, BOLD);
+    busy(
+        label,
+        &mut |s: &str| {
+            prepare_width();
+            screen(&title, "", vec![String::new(), format!(" {s}")], "", &[("Esc", "cancel")]);
+        },
+        f,
+    )
 }
 
 /// How a view was left.
@@ -299,6 +371,21 @@ pub struct List {
     note: Option<String>,
     /// + and - presses not sent to AH yet.
     cart: PendingCart,
+    /// The page being fetched in the background, if one is.
+    loading: Option<Loading>,
+    /// Counts the times `pages` was replaced, so a fetch for older pages isn't taken for the new ones.
+    generation: u64,
+    /// The next fetch skips the cache (Ctrl-R).
+    fresh: bool,
+}
+
+/// A page on its way from AH.
+struct Loading {
+    job: Job<(Pages, api::Result<Vec<Value>>, Option<crate::cache::Source>)>,
+    /// `List::generation` when it started.
+    generation: u64,
+    /// Another page (or another search) was asked for meanwhile: fetch that one when this one is in.
+    stale: bool,
 }
 
 /// How long to wait after the last key press before searching.
@@ -328,7 +415,7 @@ impl List {
             _ => None,
         };
         let bar = query.is_some();
-        List { title: title.into(), pages, mode, page: 0, sel: 0, items: vec![], msg: String::new(), query, bar, due: None, last_search: None, note: None, cart: PendingCart::default() }
+        List { title: title.into(), pages, mode, page: 0, sel: 0, items: vec![], msg: String::new(), query, bar, due: None, last_search: None, note: None, cart: PendingCart::default(), loading: None, generation: 0, fresh: false }
     }
 
     pub fn starting_at(mut self, page: u64) -> Self {
@@ -402,33 +489,110 @@ impl List {
         self.query.as_ref().is_some_and(|q| (1..MIN_QUERY).contains(&q.trim().chars().count()))
     }
 
-    fn load(&mut self) -> bool {
+    /// Replace what the list pages through (a new search, a new cart, …).
+    fn set_pages(&mut self, pages: Pages) {
+        self.pages = pages;
+        self.generation += 1;
+    }
+
+    /// Show page `self.page`: at once when it's at hand, otherwise fetched in the background while the
+    /// keys keep working. Asked again while a fetch runs, the newest wish is fetched once that one is in,
+    /// so there's never more than one request at a time and the last thing asked for wins.
+    fn load(&mut self) {
+        if let Some(l) = &mut self.loading {
+            l.stale = true;
+            return;
+        }
         if self.nothing_to_search() {
             self.items.clear();
             self.pages.total = 0;
             self.pages.pages = 1;
-            return true;
+            return;
         }
-        self.status(&c(if self.query.is_some() { "Searching…" } else { "Loading…" }, DIM));
-        let _ = crate::cache::take_source();
-        let loaded = self.pages.page(self.page);
-        self.note = crate::cache::source_note(crate::cache::take_source());
+        if self.pages.at_hand() {
+            let _ = crate::cache::take_source();
+            let loaded = self.pages.page(self.page);
+            self.note = crate::cache::source_note(crate::cache::take_source());
+            self.show(loaded);
+            return;
+        }
+        let (mut pages, page, fresh) = (self.pages.clone(), self.page, std::mem::take(&mut self.fresh));
+        let mut job = Job::start(move || {
+            let was = fresh.then(|| crate::cache::set_fresh(true));
+            let _ = crate::cache::take_source();
+            let loaded = pages.page(page);
+            let source = crate::cache::take_source();
+            if let Some(was) = was {
+                crate::cache::set_fresh(was);
+            }
+            (pages, loaded, source)
+        });
+        match job.done_within(job::QUICK) {
+            Some(done) => self.loaded(done), // from the cache: no spinner
+            None => self.loading = Some(Loading { job, generation: self.generation, stale: false }),
+        }
+    }
+
+    /// Take a page fetched in the background, if it's in.
+    fn poll_load(&mut self) {
+        let Some(l) = self.loading.as_mut() else { return };
+        let Some(done) = l.job.done() else { return };
+        let Some(l) = self.loading.take() else { return };
+        if l.generation != self.generation {
+            self.load(); // fetched for a search that's been replaced since
+        } else if l.stale {
+            self.pages = done.0; // keeps the totals (and sorted results) it brought
+            self.load();
+        } else {
+            self.loaded(done);
+        }
+    }
+
+    fn loaded(&mut self, (pages, loaded, source): (Pages, api::Result<Vec<Value>>, Option<crate::cache::Source>)) {
+        self.pages = pages;
+        self.note = crate::cache::source_note(source);
+        self.show(loaded);
+    }
+
+    fn show(&mut self, loaded: api::Result<Vec<Value>>) {
         match loaded {
             Ok(items) => {
                 self.items = items;
-                if self.items.is_empty() && self.page > 0 {
-                    self.page = self.pages.pages.saturating_sub(1);
+                let last = self.pages.pages.saturating_sub(1);
+                if self.items.is_empty() && self.page > last {
+                    self.page = last; // fewer pages than there were: show the last
                     return self.load();
                 }
                 self.sel = self.sel.min(self.items.len().saturating_sub(1));
-                true
             }
             Err(e) => {
                 self.items.clear();
                 self.msg = c(format!("✗ {e}"), RED);
-                false
             }
         }
+    }
+
+    /// What runs in the background, for the status line.
+    fn activity(&self) -> Option<String> {
+        if let Some(l) = &self.loading {
+            return Some(l.job.status(if self.query.is_some() { "Searching…" } else { "Loading…" }));
+        }
+        self.cart.activity()
+    }
+
+    /// Whether the screen should be drawn again soon without a key: something runs in the background.
+    fn working(&self) -> bool {
+        self.loading.is_some() || self.cart.sending() || app::info_loading()
+    }
+
+    /// Run `f` (a request) while the list stays on screen with a spinner; None when cancelled with Esc.
+    fn busy<T: Send + 'static>(&mut self, label: &str, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        busy(label, &mut |s: &str| self.status(s), f)
+    }
+
+    /// Run `f` (a cart change) while the list stays on screen with a spinner.
+    fn wait<T: Send + 'static>(&mut self, label: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        wait(label, &mut |s: &str| self.status(s), f)
     }
 
     /// Redraw with a temporary status (e.g. while a request runs).
@@ -486,6 +650,7 @@ impl List {
                 Mode::Stores => "No stores found. Press c for another postal code.",
                 Mode::Categories => "No categories found.",
                 _ if self.too_short() => "Keep typing…",
+                _ if self.loading.is_some() => "",
                 _ if self.nothing_to_search() => "Type what you're looking for.",
                 _ if self.due.is_some() => "",
                 _ => "No products found.",
@@ -497,23 +662,29 @@ impl List {
             let row = i.checked_sub(2).filter(|r| *r < self.items.len());
             body.push(if row == Some(self.sel) { ui::highlight(l) } else { l.to_string() });
         }
-        screen(&title, &right, body, &self.msg, self.help());
+        let status = match self.activity() {
+            Some(a) if self.msg.is_empty() => a,
+            Some(a) => format!("{}  {a}", self.msg),
+            None => self.msg.clone(),
+        };
+        screen(&title, &right, body, &status, self.help());
     }
 
     /// Fetch what's on screen again from AH, past the cache (Ctrl-R, F5; r in the cart).
     fn refresh(&mut self) {
-        let was = crate::cache::set_fresh(true);
-        self.pages.forget();
         if matches!(self.mode, Mode::Cart { .. }) {
-            self.status(&c("Loading cart…", DIM));
-            match api::basket_refresh() {
-                Ok(b) => self.cart_reload(Some(b)),
-                Err(e) => self.msg = c(format!("✗ {e}"), RED),
+            match self.busy("Loading cart…", api::basket_refresh) {
+                Some(Ok(b)) => self.cart_reload(Some(b)),
+                Some(Err(e)) => self.msg = c(format!("✗ {e}"), RED),
+                None => {}
             }
         } else {
+            let mut pages = self.pages.clone();
+            pages.forget();
+            self.set_pages(pages); // a fetch still running is for the old answers
+            self.fresh = true;
             self.load();
         }
-        crate::cache::set_fresh(was);
     }
 
     fn noun(&self) -> &'static str {
@@ -536,6 +707,9 @@ impl List {
         if page < self.pages.pages {
             self.page = page;
             self.sel = sel;
+            if !self.pages.at_hand() {
+                self.items.clear(); // the rows of the page left; the new ones come with the spinner
+            }
             self.load();
         }
     }
@@ -548,28 +722,43 @@ impl List {
         exit
     }
 
+    /// Take what the background brought in: a page, the answer to cart changes.
+    fn poll_jobs(&mut self) {
+        self.poll_load();
+        if let Some(sent) = self.cart.poll() {
+            self.cart_sent(sent);
+        }
+    }
+
     fn run_keys(&mut self) -> Exit {
         self.load();
         loop {
+            self.poll_jobs();
             self.render();
             let search_wait = self.due.map(|t| t.saturating_duration_since(Instant::now()));
-            let wait = [search_wait, self.cart.wait()].into_iter().flatten().min();
+            let tick = self.working().then_some(job::TICK);
+            let wait = [search_wait, self.cart.wait(), tick].into_iter().flatten().min();
             let Some(k) = next_key_within(wait) else {
                 // a pause: send the cart changes, and search when typing stopped
                 if self.cart.is_due() {
-                    self.send_cart();
+                    self.cart.send();
                 }
                 if self.due.is_some_and(|t| t <= Instant::now()) {
                     self.search_now();
                 }
                 continue;
             };
+            self.poll_jobs();
             let batched = is_cart_key(&k) && !(matches!(self.mode, Mode::Cart { .. }) && k.code == KeyCode::Char('a'));
             if k.code != KeyCode::Null && !(batched && self.cart.any()) {
                 self.msg.clear();
             }
             if self.cart.any() && !batched && !is_move_key(&k) {
-                self.send_cart(); // before anything that may look at the cart or leave
+                if self.typing(&k) {
+                    self.cart.send(); // in the background: typing goes on
+                } else {
+                    self.send_cart(); // before anything that may look at the cart or leave
+                }
             }
             if self.query.is_some() && self.search_key(&k) {
                 continue;
@@ -670,8 +859,8 @@ impl List {
             (Mode::Pick, KeyCode::Enter) => return Step::Exit(Exit::Picked(item)),
             (Mode::Pick, KeyCode::Char('d')) => return nested(show_product(&item)),
             (Mode::Products { .. }, KeyCode::Enter) => return nested(show_product(&item)),
-            (Mode::Products { .. }, KeyCode::Char('a' | '+' | '=')) => self.msg = self.cart.change(api::id(&item), api::title(&item), 1),
-            (Mode::Products { .. }, KeyCode::Char('-' | '_')) => self.msg = self.cart.change(api::id(&item), api::title(&item), -1),
+            (Mode::Products { .. }, KeyCode::Char('a' | '+' | '=')) => self.msg = self.cart.change(api::id(&item), api::title(&item), 1, None),
+            (Mode::Products { .. }, KeyCode::Char('-' | '_')) => self.msg = self.cart.change(api::id(&item), api::title(&item), -1, None),
             (Mode::Products { .. } | Mode::Cart { .. }, KeyCode::Char('o')) => {
                 let id = item["id"].as_u64();
                 let _ = open::that_detached(api::web_url(id.unwrap_or(0)));
@@ -679,10 +868,10 @@ impl List {
             (Mode::Offers { .. }, KeyCode::Enter) => return self.open_offer(&item),
             (Mode::Recipes, KeyCode::Enter) => {
                 let id = item["id"].as_u64().unwrap_or(0);
-                self.status(&c("Loading recipe…", DIM));
-                match api::recipe(id) {
-                    Ok(r) => return nested(show_recipe(&r)),
-                    Err(e) => self.msg = c(format!("✗ {e}"), RED),
+                match self.busy("Loading recipe…", move || api::recipe(id)) {
+                    Some(Ok(r)) => return nested(show_recipe(&r)),
+                    Some(Err(e)) => self.msg = c(format!("✗ {e}"), RED),
+                    None => {}
                 }
             }
             (Mode::Ingredients { .. }, KeyCode::Enter) => return self.ingredient_search(&item),
@@ -706,13 +895,13 @@ impl List {
             (Mode::Categories, KeyCode::Enter) => return self.open_category(&item),
             (Mode::Offers { .. }, KeyCode::Char('a')) => {
                 let ids: Vec<u64> = item["productIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-                self.status(&c("Loading products…", DIM));
-                match api::products(&ids) {
-                    Ok(prods) => match prods.iter().find(|p| api::orderable(p)) {
+                match self.busy("Loading products…", move || api::products(&ids)) {
+                    Some(Ok(prods)) => match prods.iter().find(|p| api::orderable(p)) {
                         Some(p) => self.add(&p.clone()),
                         None => self.msg = c("No orderable products in this offer.", RED),
                     },
-                    Err(e) => self.msg = c(format!("✗ {e}"), RED),
+                    Some(Err(e)) => self.msg = c(format!("✗ {e}"), RED),
+                    None => {}
                 }
             }
             (Mode::Cart { .. }, KeyCode::Enter) => {
@@ -731,6 +920,12 @@ impl List {
             _ => {}
         }
         Step::Stay
+    }
+
+    /// A key that only edits the text in the search bar.
+    fn typing(&self, k: &KeyEvent) -> bool {
+        let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        self.query.is_some() && self.bar && plain && matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace)
     }
 
     /// Keys for the search bar. True when handled.
@@ -784,7 +979,7 @@ impl List {
             return;
         }
         let (params, sort) = (SearchParams { query: q, ..params.clone() }, *sort);
-        self.pages = Pages::search(params.clone(), sort, self.pages.size);
+        self.set_pages(Pages::search(params.clone(), sort, self.pages.size));
         self.mode = Mode::Products { search: Some((params, sort)) };
         self.page = 0;
         self.sel = 0;
@@ -795,8 +990,8 @@ impl List {
     }
 
     fn add(&mut self, p: &Value) {
-        self.status(&c("Adding…", DIM));
-        self.msg = match commands::add_lines(&[(p.clone(), 1)]) {
+        let p = p.clone();
+        self.msg = match self.wait("Adding…", move || commands::add_lines(&[(p, 1)])) {
             Ok((_, mut lines)) => {
                 if matches!(self.mode, Mode::Cart { .. }) {
                     lines.pop(); // the cart's totals are on screen already
@@ -809,14 +1004,14 @@ impl List {
 
     fn open_offer(&mut self, seg: &Value) -> Step {
         let ids: Vec<u64> = seg["productIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-        self.status(&c("Loading products…", DIM));
-        match api::products(&ids) {
-            Ok(prods) => {
+        match self.busy("Loading products…", move || api::products(&ids)) {
+            Some(Ok(prods)) => {
                 let title = seg["title"].as_str().unwrap_or("Offer").to_string();
                 let _crumb = Crumb::push(title.clone());
                 return nested(List::new(title, Pages::list(prods, list_rows()), Mode::Products { search: None }).run());
             }
-            Err(e) => self.msg = c(format!("✗ {e}"), RED),
+            Some(Err(e)) => self.msg = c(format!("✗ {e}"), RED),
+            None => {}
         }
         Step::Stay
     }
@@ -839,23 +1034,30 @@ impl List {
     fn cart_bump(&mut self, item: &Value, delta: i64) {
         let id = item["id"].as_u64().unwrap_or(0);
         let title = item["product"]["title"].as_str().unwrap_or("item").to_string();
-        self.msg = self.cart.change(id, &title, delta);
-        if let (Some(q), Some(row)) = (self.cart.wanted(id), self.items.get_mut(self.sel)) {
+        self.msg = self.cart.change(id, &title, delta, item["quantity"].as_i64());
+        if let (Some(Qty::Set(q)), Some(row)) = (self.cart.wanted(id), self.items.get_mut(self.sel)) {
             row["quantity"] = q.into();
         }
     }
 
-    /// Send the waiting + and - presses, and show the result.
+    /// Send the waiting + and - presses and wait for AH's answer (before leaving, or before something
+    /// that may look at the cart).
     fn send_cart(&mut self) {
         if !self.cart.any() {
             return;
         }
-        self.status(&c("Saving cart…", DIM));
-        let Some((msg, basket)) = self.cart.flush() else { return };
-        if let (Mode::Cart { .. }, Some(b)) = (&self.mode, basket) {
-            self.cart_reload(Some(b));
-        } else if matches!(self.mode, Mode::Cart { .. }) {
-            self.cart_reload(None); // undo the quantities shown but not saved
+        let mut cart = std::mem::take(&mut self.cart);
+        let sent = cart.settle(&mut |s: &str| self.status(s));
+        self.cart = cart;
+        if let Some(sent) = sent {
+            self.cart_sent(sent);
+        }
+    }
+
+    /// AH's answer to cart changes: show it, and in the cart view the cart as it is now.
+    fn cart_sent(&mut self, (msg, basket): Sent) {
+        if matches!(self.mode, Mode::Cart { .. }) {
+            self.cart_reload(basket); // without one (it failed): undo the quantities shown but not saved
         }
         self.msg = msg;
     }
@@ -863,8 +1065,7 @@ impl List {
     fn cart_change(&mut self, item: &Value, delta: i64) {
         let id = item["id"].as_u64().unwrap_or(0);
         let q = (item["quantity"].as_i64().unwrap_or(0) + delta).max(0);
-        self.status(&c("Updating…", DIM));
-        match api::basket_set(&[(id, q)]) {
+        match self.wait("Updating…", move || api::basket_set(&[(id, q)])) {
             Ok(b) => {
                 let title = item["product"]["title"].as_str().unwrap_or("item");
                 let note = if q == 0 { format!("Removed {title}") } else { format!("{q}× {title}") };
@@ -880,16 +1081,17 @@ impl List {
         if text.is_empty() {
             return;
         }
-        self.status(&c(format!("Finding “{text}”…"), DIM));
-        match commands::best_match(&text, false, &[]) {
-            Ok(Some((p, _))) => {
+        let find = text.clone();
+        match self.busy(&format!("Finding “{text}”…"), move || commands::best_match(&find, false, &[])) {
+            Some(Ok(Some((p, _)))) => {
                 self.add(&p);
                 let msg = std::mem::take(&mut self.msg);
                 self.cart_reload(None);
                 self.msg = msg;
             }
-            Ok(None) => self.msg = c(format!("Nothing orderable found for “{text}”."), RED),
-            Err(e) => self.msg = c(format!("✗ {e}"), RED),
+            Some(Ok(None)) => self.msg = c(format!("Nothing orderable found for “{text}”."), RED),
+            Some(Err(e)) => self.msg = c(format!("✗ {e}"), RED),
+            None => {}
         }
     }
 
@@ -897,19 +1099,23 @@ impl List {
     fn cart_reload(&mut self, basket: Option<Value>) {
         let basket = match basket {
             Some(b) => b,
-            None => {
-                self.status(&c("Loading cart…", DIM));
-                match api::basket() {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.msg = c(format!("✗ {e}"), RED);
-                        return;
-                    }
+            None => match self.busy("Loading cart…", api::basket) {
+                Some(Ok(b)) => b,
+                Some(Err(e)) => {
+                    self.msg = c(format!("✗ {e}"), RED);
+                    return;
                 }
-            }
+                None => return,
+            },
         };
-        let items = basket["items"].as_array().cloned().unwrap_or_default();
-        self.pages = Pages::list(items, self.pages.size);
+        let mut items = basket["items"].as_array().cloned().unwrap_or_default();
+        for row in &mut items {
+            // presses not sent yet keep showing
+            if let Some(Qty::Set(q)) = row["id"].as_u64().and_then(|id| self.cart.wanted(id)) {
+                row["quantity"] = q.into();
+            }
+        }
+        self.set_pages(Pages::list(items, self.pages.size));
         self.mode = Mode::Cart { basket };
         self.load();
     }
@@ -935,11 +1141,12 @@ impl List {
     /// + on an ingredient: the best match goes into the cart (batched like any +).
     fn ingredient_add(&mut self, item: &Value) {
         let q = Self::ingredient_query(item);
-        self.status(&c(format!("Finding “{q}”…"), DIM));
-        self.msg = match commands::best_match(&q, false, &[]) {
-            Ok(Some((p, _))) => self.cart.change(api::id(&p), api::title(&p), 1),
-            Ok(None) => c(format!("Nothing orderable found for “{q}”. Enter shows what there is."), RED),
-            Err(e) => c(format!("✗ {e}"), RED),
+        let find = q.clone();
+        self.msg = match self.busy(&format!("Finding “{q}”…"), move || commands::best_match(&find, false, &[])) {
+            Some(Ok(Some((p, _)))) => self.cart.change(api::id(&p), api::title(&p), 1, None),
+            Some(Ok(None)) => c(format!("Nothing orderable found for “{q}”. Enter shows what there is."), RED),
+            Some(Err(e)) => c(format!("✗ {e}"), RED),
+            None => String::new(),
         };
     }
 
@@ -950,18 +1157,19 @@ impl List {
             self.msg = c(format!("“{pc}” isn't a Dutch postal code (like 3584AA)."), RED);
             return;
         }
-        self.status(&c("Finding stores…", DIM));
-        match api::stores(&pc, STORES_SHOWN) {
-            Ok(stores) => {
+        let code = pc.clone();
+        match self.busy("Finding stores…", move || api::stores(&code, STORES_SHOWN)) {
+            None => {}
+            Some(Err(e)) => self.msg = c(format!("✗ {e}"), RED),
+            Some(Ok(stores)) => {
                 api::save_postal_code(&pc);
                 self.title = format!("Stores near {}", pc.to_uppercase());
-                self.pages = Pages::list(stores, self.pages.size);
+                self.set_pages(Pages::list(stores, self.pages.size));
                 self.mode = Mode::Stores;
                 self.page = 0;
                 self.sel = 0;
                 self.load();
             }
-            Err(e) => self.msg = c(format!("✗ {e}"), RED),
         }
     }
 
@@ -1006,14 +1214,14 @@ pub fn show_recipe(r: &Value) -> Exit {
 
 /// The stores near a postal code.
 pub fn stores_view(postal_code: &str) -> Exit {
-    prepare_width();
-    screen(&c("Stores", BOLD), "", vec![String::new(), format!(" {}", c("Finding stores…", DIM))], "", &[]);
-    match api::stores(postal_code, STORES_SHOWN) {
-        Ok(stores) => {
+    let code = postal_code.to_string();
+    match loading("Stores", "Finding stores…", move || api::stores(&code, STORES_SHOWN)) {
+        None => Exit::Back,
+        Some(Ok(stores)) => {
             let title = format!("Stores near {}", postal_code.to_uppercase());
             List::new(title, Pages::list(stores, list_rows()), Mode::Stores).run()
         }
-        Err(e) => message("Stores", &c(format!("✗ {e}"), RED)),
+        Some(Err(e)) => message("Stores", &c(format!("✗ {e}"), RED)),
     }
 }
 
@@ -1114,12 +1322,17 @@ pub fn show_product(p: &Value) -> Exit {
     let full = if p.get("summary").is_some() || p.get("taxonomies").is_some() {
         p.clone() // already the full product
     } else {
-        prepare_width();
-        screen(&c("Product", BOLD), "", vec![String::new(), format!(" {}", c("Loading…", DIM))], "", &[]);
-        api::product(id).unwrap_or_else(|| p.clone())
+        match loading("Product", "Loading…", move || api::product(id)) {
+            Some(full) => full.unwrap_or_else(|| p.clone()),
+            None => return Exit::Back,
+        }
     };
     let orderable = api::orderable(&full);
-    let mut msg = in_cart_note(id);
+    // "2 in your cart": from the cart seen lately, else asked in the background
+    let (mut msg, mut note) = match api::remembered_basket_for_display() {
+        Some(b) => (in_cart_note(&b, id), None),
+        None => (String::new(), Some(Job::start(move || api::basket_for_display().map(|b| in_cart_note(&b, id)).unwrap_or_default()))),
+    };
     let title = c(api::title(&full), BOLD);
     let right = match crate::cache::source_note(crate::cache::take_source()) {
         Some(n) => format!("{}  ·  {}", c(n.replace(" · Ctrl-R refreshes", ""), ui::YELLOW_DIM), c(format!("id {id}"), DIM)),
@@ -1130,25 +1343,44 @@ pub fn show_product(p: &Value) -> Exit {
     } else {
         &[("o", "open on ah.nl"), ("Esc", "back")]
     };
-    let mut cart = PendingCart::default();
-    let exit = loop {
+    let body_now = || {
         prepare_width();
         let mut body = vec![String::new()];
         body.extend(ui::product_panel(&full).lines().map(|l| format!(" {l}")));
-        screen(&title, &right, body.clone(), &msg, keys);
-        let Some(k) = next_key_within(cart.wait()) else {
-            // a pause after + or -: send it
-            screen(&title, &right, body.clone(), &c("Saving cart…", DIM), keys);
-            if let Some((m, _)) = cart.flush() {
-                msg = m;
+        body
+    };
+    let mut cart = PendingCart::default();
+    let exit = loop {
+        if let Some(n) = note.as_mut().and_then(Job::done) {
+            note = None;
+            if msg.is_empty() {
+                msg = n;
+            }
+        }
+        if let Some((m, _)) = cart.poll() {
+            msg = m;
+        }
+        let body = body_now();
+        let status = match cart.activity() {
+            Some(a) if msg.is_empty() => a,
+            Some(a) => format!("{msg}  {a}"),
+            None => msg.clone(),
+        };
+        screen(&title, &right, body.clone(), &status, keys);
+        let tick = (note.is_some() || cart.sending() || app::info_loading()).then_some(job::TICK);
+        let wait = [cart.wait(), tick].into_iter().flatten().min();
+        let Some(k) = next_key_within(wait) else {
+            if cart.is_due() {
+                cart.send(); // a pause after + or -: send it
             }
             continue;
         };
-        if cart.any() && !is_cart_key(&k) && k.code != KeyCode::Null {
-            screen(&title, &right, body.clone(), &c("Saving cart…", DIM), keys);
-            if let Some((m, _)) = cart.flush() {
-                msg = m;
-            }
+        if cart.any()
+            && !is_cart_key(&k)
+            && k.code != KeyCode::Null
+            && let Some((m, _)) = cart.settle(&mut |s: &str| screen(&title, &right, body.clone(), s, keys))
+        {
+            msg = m;
         }
         let mut status = |s: &str| screen(&title, &right, body.clone(), s, keys);
         match app::global_key(&k, &mut status) {
@@ -1162,8 +1394,8 @@ pub fn show_product(p: &Value) -> Exit {
         }
         match k.code {
             KeyCode::Null => {}
-            KeyCode::Char('+' | 'a' | '=') if orderable => msg = cart.change(id, api::title(&full), 1),
-            KeyCode::Char('-' | '_') if orderable => msg = cart.change(id, api::title(&full), -1),
+            KeyCode::Char('+' | 'a' | '=') if orderable => msg = cart.change(id, api::title(&full), 1, None),
+            KeyCode::Char('-' | '_') if orderable => msg = cart.change(id, api::title(&full), -1, None),
             KeyCode::Char('o') => {
                 let _ = open::that_detached(api::web_url(id));
             }
@@ -1174,7 +1406,8 @@ pub fn show_product(p: &Value) -> Exit {
             }
         }
     };
-    cart.flush(); // anything still waiting (normally sent already when the key that leaves was pressed)
+    // anything still waiting (normally sent already when the key that leaves was pressed)
+    cart.settle(&mut |s: &str| screen(&title, &right, body_now(), s, keys));
     exit
 }
 
@@ -1232,12 +1465,9 @@ fn fit(msg: &str) -> String {
 }
 
 /// "3 in your cart" for a product, or nothing.
-fn in_cart_note(id: u64) -> String {
-    let n = api::basket_for_display().ok().and_then(|b| {
-        b["items"].as_array()?.iter().find(|i| i["id"].as_u64() == Some(id)).and_then(|i| i["quantity"].as_i64())
-    });
-    match n {
-        Some(n) if n > 0 => c(format!("{n} in your cart"), GREEN),
+fn in_cart_note(basket: &Value, id: u64) -> String {
+    match quantity_in(basket, id) {
+        n if n > 0 => c(format!("{n} in your cart"), GREEN),
         _ => String::new(),
     }
 }
@@ -1249,95 +1479,209 @@ const CART_DELAY: Duration = Duration::from_millis(600);
 
 /// Cart changes from + and - that haven't been sent yet. Quick presses add up here, and once the keys stop
 /// one request sets the final quantities (`basketItemsUpdate`; `basketItemsAdd` for products not in the cart
-/// yet). Exact quantities, not "one more", so sending twice can't double anything.
+/// yet). Exact quantities, not "one more", so sending twice can't double anything. It's sent in the
+/// background: the keys keep working, and presses meanwhile wait for the next request.
 #[derive(Default)]
 pub struct PendingCart {
-    /// Product id, quantity wanted, title.
-    want: Vec<(u64, i64, String)>,
+    want: Vec<Want>,
     due: Option<Instant>,
+    /// Changes on their way to AH, and the request taking them.
+    sending: Option<(Vec<Want>, Job<Sent>)>,
+}
+
+/// AH's answer to cart changes: the message to show, and the new cart (None when it failed).
+type Sent = (String, Option<Value>);
+
+#[derive(Clone)]
+struct Want {
+    id: u64,
+    qty: Qty,
+    title: String,
+}
+
+/// What a product's quantity should become.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Qty {
+    /// This many.
+    Set(i64),
+    /// This many more (fewer when negative) than the cart has: when a key was pressed, the cart wasn't
+    /// known without asking AH, so the sum is made when the change is sent, with the cart read then.
+    Add(i64),
+}
+
+impl Qty {
+    fn plus(self, delta: i64) -> Qty {
+        match self {
+            Qty::Set(q) => Qty::Set((q + delta).max(0)),
+            Qty::Add(d) => Qty::Add(d + delta),
+        }
+    }
 }
 
 impl PendingCart {
-    /// Something waits to be sent.
+    /// Something waits to be sent, or is being sent.
     pub fn any(&self) -> bool {
-        !self.want.is_empty()
+        !self.want.is_empty() || self.sending.is_some()
     }
 
-    /// How long until the changes should be sent.
+    /// A request with changes is on its way.
+    pub fn sending(&self) -> bool {
+        self.sending.is_some()
+    }
+
+    /// How long until the changes should be sent. None while a request runs: the next one waits for it.
     pub fn wait(&self) -> Option<Duration> {
+        if self.sending() {
+            return None;
+        }
         self.due.map(|t| t.saturating_duration_since(Instant::now()))
     }
 
     pub fn is_due(&self) -> bool {
-        self.due.is_some_and(|t| t <= Instant::now())
+        !self.sending() && self.due.is_some_and(|t| t <= Instant::now())
     }
 
-    /// The quantity this product will have, if it has a change waiting.
-    pub fn wanted(&self, id: u64) -> Option<i64> {
-        self.want.iter().find(|w| w.0 == id).map(|w| w.1)
+    /// What this product's quantity will become, if it has a change waiting or on its way.
+    pub fn wanted(&self, id: u64) -> Option<Qty> {
+        let sent = self.sending.as_ref().and_then(|(w, _)| w.iter().find(|w| w.id == id));
+        self.want.iter().find(|w| w.id == id).or(sent).map(|w| w.qty)
     }
 
-    /// One more (`delta` 1) or one less (-1) of a product; returns the message to show. Asks AH only for
-    /// the current quantity, and only when the cart wasn't seen in the last few seconds.
-    pub fn change(&mut self, id: u64, title: &str, delta: i64) -> String {
-        let base = match self.wanted(id) {
-            Some(q) => q,
-            None => match api::basket() {
-                Ok(b) => quantity_in(&b, id),
-                Err(e) => return c(format!("✗ {e}"), RED),
-            },
+    /// "⠹ Saving cart…" while a request runs.
+    pub fn activity(&self) -> Option<String> {
+        self.sending.as_ref().map(|(_, job)| job.status("Saving cart…"))
+    }
+
+    /// One more (`delta` 1) or one less (-1) of a product; returns the message to show. `known` is the
+    /// quantity in the cart when the caller knows it. Never asks AH: without a quantity known (here or in
+    /// the cart seen in the last few seconds), the change is kept as "this many more" until it's sent.
+    pub fn change(&mut self, id: u64, title: &str, delta: i64, known: Option<i64>) -> String {
+        let qty = match self.want.iter().find(|w| w.id == id) {
+            Some(w) => w.qty.plus(delta),
+            None => {
+                let base = match self.sending.as_ref().and_then(|(w, _)| w.iter().find(|w| w.id == id)) {
+                    Some(w) => match w.qty {
+                        Qty::Set(q) => Some(q),
+                        Qty::Add(_) => None, // the cart after that request: read when this one goes
+                    },
+                    None => known.or_else(|| api::remembered_basket_for_changes().map(|b| quantity_in(&b, id))),
+                };
+                match base {
+                    Some(0) if delta < 0 => return c(format!("{title} isn't in your cart."), DIM),
+                    Some(q) => Qty::Set(q).plus(delta),
+                    None => Qty::Add(delta),
+                }
+            }
         };
-        if base == 0 && delta < 0 {
-            return c(format!("{title} isn't in your cart."), DIM);
-        }
-        let q = (base + delta).max(0);
-        match self.want.iter_mut().find(|w| w.0 == id) {
-            Some(w) => w.1 = q,
-            None => self.want.push((id, q, title.to_string())),
+        match self.want.iter_mut().find(|w| w.id == id) {
+            Some(w) => w.qty = qty,
+            None => self.want.push(Want { id, qty, title: title.to_string() }),
         }
         self.due = Some(Instant::now() + CART_DELAY);
-        let what = if q == 0 { format!("Removing {title}") } else { format!("{q}× {title}") };
+        let what = match qty {
+            Qty::Set(0) => format!("Removing {title}"),
+            Qty::Set(q) => format!("{q}× {title}"),
+            Qty::Add(d) if d >= 0 => format!("+{d} {title}"),
+            Qty::Add(d) => format!("−{} {title}", -d),
+        };
         format!("{} {what}  {}", c("…", DIM), c("saving", DIM))
     }
 
-    /// Send what's waiting. None when nothing was; otherwise the message to show and the new cart.
-    pub fn flush(&mut self) -> Option<(String, Option<Value>)> {
+    /// Start sending what's waiting, in the background, unless a request is on its way already.
+    pub fn send(&mut self) {
+        if self.sending.is_some() || self.want.is_empty() {
+            return;
+        }
         self.due = None;
-        if self.want.is_empty() {
-            return None;
+        let mut want = std::mem::take(&mut self.want);
+        want.retain(|w| w.qty != Qty::Add(0)); // + then -: nothing to send
+        if want.is_empty() {
+            return;
         }
-        let want = std::mem::take(&mut self.want);
-        let cart = match api::basket() {
-            Ok(b) => b,
-            Err(e) => return Some((c(format!("✗ Cart not updated: {e}"), RED), None)),
-        };
-        let (sets, adds): (Vec<_>, Vec<_>) = want.iter().partition(|w| quantity_in(&cart, w.0) > 0);
-        let sets: Vec<(u64, i64)> = sets.iter().map(|w| (w.0, w.1)).collect();
-        let adds: Vec<(u64, i64)> = adds.iter().filter(|w| w.1 > 0).map(|w| (w.0, w.1)).collect();
-        let mut b = cart;
-        for (items, add) in [(sets, false), (adds, true)] {
-            if items.is_empty() {
-                continue;
-            }
-            let sent = if add { api::basket_add(&items) } else { api::basket_set(&items) };
-            match sent {
-                Ok(nb) => b = nb,
-                Err(e) => return Some((c(format!("✗ Cart not updated: {e}"), RED), None)),
-            }
-        }
-        let total = ui::euro(b["summary"]["price"]["totalPrice"]["amount"].as_f64());
-        let mut done = vec![];
-        for (id, q, title) in &want {
-            let got = quantity_in(&b, *id);
-            if got != *q {
-                let msg = format!("✗ {title}: {got} in your cart, not {q} (not available?)");
-                return Some((c(msg, RED), Some(b)));
-            }
-            done.push(if *q == 0 { format!("Removed {title}") } else { format!("{q}× in cart: {title}") });
-        }
-        let msg = format!("{} {}  {}", c("✓", GREEN), done.join(", "), c(format!("(cart: {total})"), DIM));
-        Some((msg, Some(b)))
+        let to_send = want.clone();
+        self.sending = Some((want, Job::start(move || send_changes(&to_send))));
     }
+
+    /// AH's answer, once it's in: the message to show and the new cart (None when it failed).
+    pub fn poll(&mut self) -> Option<Sent> {
+        let answer = self.sending.as_mut()?.1.done()?;
+        self.sending = None;
+        Some(answer)
+    }
+
+    /// Send everything and wait until AH has it, with `redraw` showing a spinner. The answer to show: the
+    /// first failure if there was one, else the last answer. None when nothing was waiting.
+    pub fn settle(&mut self, redraw: &mut dyn FnMut(&str)) -> Option<Sent> {
+        let mut answer: Option<Sent> = None;
+        while self.any() {
+            self.send();
+            let Some((_, job)) = &mut self.sending else { break };
+            let a = match job.done_within(job::QUICK) {
+                Some(a) => a,
+                None => loop {
+                    redraw(&job.status("Saving cart…"));
+                    if let Some(a) = job.done_within(job::TICK) {
+                        break a;
+                    }
+                },
+            };
+            self.sending = None;
+            if answer.as_ref().is_none_or(|(_, b)| b.is_some()) {
+                answer = Some(a); // a failure stays
+            }
+        }
+        answer
+    }
+}
+
+/// Set the quantities `want` asks for (one request per kind of change, after reading the cart if it wasn't
+/// seen in the last few seconds). The message to show, and the new cart; None when it failed.
+fn send_changes(want: &[Want]) -> Sent {
+    let cart = match api::basket() {
+        Ok(b) => b,
+        Err(e) => return (c(format!("✗ Cart not updated: {e}"), RED), None),
+    };
+    // (id, quantity wanted, quantity in the cart now, title)
+    let want: Vec<(u64, i64, i64, &str)> = want
+        .iter()
+        .map(|w| {
+            let now = quantity_in(&cart, w.id);
+            let q = match w.qty {
+                Qty::Set(q) => q,
+                Qty::Add(d) => (now + d).max(0),
+            };
+            (w.id, q, now, w.title.as_str())
+        })
+        .collect();
+    let sets: Vec<(u64, i64)> = want.iter().filter(|w| w.2 > 0 && w.1 != w.2).map(|w| (w.0, w.1)).collect();
+    let adds: Vec<(u64, i64)> = want.iter().filter(|w| w.2 == 0 && w.1 > 0).map(|w| (w.0, w.1)).collect();
+    let mut b = cart;
+    for (items, add) in [(sets, false), (adds, true)] {
+        if items.is_empty() {
+            continue;
+        }
+        let sent = if add { api::basket_add(&items) } else { api::basket_set(&items) };
+        match sent {
+            Ok(nb) => b = nb,
+            Err(e) => return (c(format!("✗ Cart not updated: {e}"), RED), None),
+        }
+    }
+    let total = ui::euro(b["summary"]["price"]["totalPrice"]["amount"].as_f64());
+    let mut done = vec![];
+    for (id, q, before, title) in &want {
+        let got = quantity_in(&b, *id);
+        if got != *q {
+            let msg = format!("✗ {title}: {got} in your cart, not {q} (not available?)");
+            return (c(msg, RED), Some(b));
+        }
+        done.push(match (q, before) {
+            (0, 0) => format!("{title} isn't in your cart"),
+            (0, _) => format!("Removed {title}"),
+            _ => format!("{q}× in cart: {title}"),
+        });
+    }
+    let msg = format!("{} {}  {}", c("✓", GREEN), done.join(", "), c(format!("(cart: {total})"), DIM));
+    (msg, Some(b))
 }
 
 /// How many of a product a cart holds.
@@ -1390,7 +1734,43 @@ mod tests {
     fn nothing_waiting_sends_nothing() {
         let mut p = PendingCart::default();
         assert!(!p.any() && p.wait().is_none() && !p.is_due());
-        assert!(p.flush().is_none(), "no request without changes");
+        p.send();
+        assert!(!p.sending(), "no request without changes");
+        assert!(p.settle(&mut |_| panic!("nothing to wait for")).is_none());
+    }
+
+    #[test]
+    fn presses_never_wait_for_the_cart() {
+        // no cart seen by this process: the presses are kept as "this many more", without asking AH
+        let mut p = PendingCart::default();
+        p.change(1608, "melk", 1, None);
+        p.change(1608, "melk", 1, None);
+        assert_eq!(p.wanted(1608), Some(Qty::Add(2)));
+        let msg = p.change(1608, "melk", -1, None);
+        assert_eq!(p.wanted(1608), Some(Qty::Add(1)));
+        assert!(ui::strip(&msg).contains("+1 melk"), "{msg}");
+        // with the quantity known: exact
+        p.change(420727, "kaas", 1, Some(2));
+        assert_eq!(p.wanted(420727), Some(Qty::Set(3)));
+        let msg = p.change(5, "brood", -1, Some(0));
+        assert!(ui::strip(&msg).contains("isn't in your cart"), "{msg}");
+        assert_eq!(p.wanted(5), None, "nothing to send");
+        assert!(p.is_due() || p.wait().is_some(), "sent after a pause");
+    }
+
+    #[test]
+    fn plus_then_minus_sends_nothing() {
+        let mut p = PendingCart::default();
+        p.change(1608, "melk", 1, None);
+        p.change(1608, "melk", -1, None);
+        p.send();
+        assert!(!p.sending() && !p.any(), "no request for a change that adds up to nothing");
+    }
+
+    #[test]
+    fn quantities_never_go_below_zero() {
+        assert_eq!(Qty::Set(1).plus(-3), Qty::Set(0));
+        assert_eq!(Qty::Add(1).plus(-3), Qty::Add(-2), "resolved against the cart when sent");
     }
 
     #[test]

@@ -41,11 +41,13 @@ pub fn with_spinner<T>(msg: &str, f: impl FnOnce() -> T) -> T {
 
 // ------------------------------------------------------------------------- paging
 
+#[derive(Clone)]
 pub enum Source {
     Search { params: SearchParams, sort: Sort, all: Option<Vec<Value>> },
     List(Vec<Value>),
 }
 
+#[derive(Clone)]
 pub struct Pages {
     pub src: Source,
     pub size: u64,
@@ -77,6 +79,14 @@ impl Pages {
     pub fn forget(&mut self) {
         if let Source::Search { all, .. } = &mut self.src {
             *all = None;
+        }
+    }
+
+    /// Whether `page` can be given without asking AH (a list, or sorted results fetched already).
+    pub fn at_hand(&self) -> bool {
+        match &self.src {
+            Source::List(_) => true,
+            Source::Search { sort, all, .. } => *sort != Sort::Relevance && all.is_some(),
         }
     }
 

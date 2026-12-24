@@ -53,7 +53,7 @@ lifetime in [Caching](#caching), by this or any other `ah` process on the machin
 |---|---|
 | Any command, first time in a while | +1 for a token: an anonymous token (reused until it expires) or a refresh of the login (only when it is within a minute of expiring) |
 | `ah search kaas` (default order) | 1 per page viewed; 0 when cached |
-| Live search while typing | Nothing until 2 letters and a 0.5 s pause; then at most 1 per second while typing continues, and 1 when typing stops; 0 for any search already cached |
+| Live search while typing | Nothing until 2 letters and a 0.5 s pause; then at most 1 per second while typing continues, and 1 when typing stops; 0 for any search already cached. Never two at a time: while one runs, typing goes on, and only the newest text is searched when it's in |
 | `ah search kaas --sort price` | To sort across all results: up to 5 pages of 200 products (at most 1000), at most 2 requests at a time; 0 when cached |
 | Open a product | 1 for the details, 0 when cached; the "2 in your cart" note uses the cart this process last saw (up to 5 minutes old) |
 | `ah bonus` | 1 for all offers (filtering is done locally), 0 when cached |
@@ -66,7 +66,7 @@ lifetime in [Caching](#caching), by this or any other `ah` process on the machin
 | `+` on a recipe ingredient | 1 search to find the best match (0 when cached), then the batched cart change below |
 | `ah store 3584AA`, Stores view | 1 for 20 stores with their hours, 0 when cached; opening a store 0 |
 | `ah map`, the store map | 1 for every store, once a day (cached on disk); zooming, moving, filtering and finding a town, street or store 0. Finding a whole postal code 1 (cached 12 h) |
-| `+` / `-` in the app, pressed quickly | 1 for the whole burst: the presses add up on screen, and 0.6 s after the last one a single request sets the final quantities. Measured: 5 × `+` sends one `basketItemsAdd` of 5, and `+ + -` sends one `basketItemsUpdate`. Plus 1 cart read first when the cart wasn't seen in the last 20 seconds |
+| `+` / `-` in the app, pressed quickly | 1 for the whole burst: the presses add up on screen, and 0.6 s after the last one a single request sets the final quantities. Measured: 5 × `+` sends one `basketItemsAdd` of 5, and `+ + -` sends one `basketItemsUpdate`. Plus 1 cart read first when the cart wasn't seen in the last 20 seconds, made when the change is sent (the presses show at once). `+` then `-` sends no change (and nothing at all when the cart wasn't known) |
 | `ah cart add 2x melk` | 1–2 searches to find the best match (2 with `--bonus`), 0 when cached; then 1 to add |
 | The app's header (cart total) | 1 small cart-total request when the app starts (0 when the cart was seen in the last 5 minutes); after that it shows the cart from the last cart change, without asking again |
 | The app's header (account name) | 1 request when the app starts, logged in only |

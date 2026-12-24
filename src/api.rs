@@ -295,7 +295,12 @@ fn anonymous_token(force: bool) -> Result<String> {
 }
 
 /// The logged-in user's token if there is a session, otherwise an anonymous one.
+///
+/// One thread at a time: the app runs requests on several threads, and two refreshes at once would both
+/// spend the same refresh token, so the second could log the user out. Who waits finds the new token.
 pub fn token(force_refresh: bool) -> Result<String> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     match load_session() {
         None => anonymous_token(force_refresh),
         Some(mut s) => {
@@ -692,6 +697,16 @@ pub fn basket() -> Result<Value> {
         return Ok(b);
     }
     basket_refresh()
+}
+
+/// The cart as remembered, without asking AH: recent enough to base a change on.
+pub fn remembered_basket_for_changes() -> Option<Value> {
+    remembered_basket(BASKET_FOR_CHANGES)
+}
+
+/// The cart as remembered, without asking AH: recent enough to show.
+pub fn remembered_basket_for_display() -> Option<Value> {
+    remembered_basket(BASKET_FOR_DISPLAY)
 }
 
 /// The cart, for showing only: may be a few minutes old.

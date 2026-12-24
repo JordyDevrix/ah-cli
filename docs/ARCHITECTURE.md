@@ -39,6 +39,7 @@ renders in the terminal, and keeps a few small files in the user's own config an
 | `splash.rs` | The welcome screen: the name decrypting out of noise, then a boot log of local state (version, login, cached answers, bonus week). Frames are pure functions of the frame number, so they are tested without a terminal. |
 | `barcode.rs` | EAN-13 encoding and drawing with block characters. Pure functions, fully unit-tested. |
 | `login.rs` | The login flow: opens AH's login page and receives the `appie://login-exit?code=…` redirect through a small URL handler it registers (Linux: a hidden `.desktop` entry; macOS: a tiny AppleScript app). Pasting the code works too. |
+| `job.rs` | Requests off the key loop: a view starts one on a thread, keeps drawing (with a turning spinner) and reading keys, and takes the result when it's in. `tui::busy` (Esc cancels; keys typed meanwhile are kept), `tui::wait` (for cart changes, which can't be called back) and `tui::loading` (a view's first load) are built on it. |
 | `complete.rs` | Dynamic shell completion (product words, category ids, cart items) and `ah completion --install`; disk caches for category lists. |
 
 The split keeps I/O at the edges: `api.rs` does network I/O, `tui.rs` does terminal I/O, and `ui.rs`,
@@ -81,8 +82,9 @@ All dependencies are well-known crates. The list is kept short on purpose; each 
 | `open` | Opening ah.nl and the login page in the browser. |
 | `libc` | Terminal size and waiting on stdin during login (Unix). |
 
-No async runtime: the tool makes one request at a time (two at most, see
-[API usage](API_USAGE.md#how-many-requests)), so blocking I/O is simpler and enough.
+No async runtime: the tool makes few requests (see [API usage](API_USAGE.md#how-many-requests)), so blocking
+I/O is simpler and enough. The full-screen app runs them on plain threads (`job.rs`), so the keys never wait for
+the network ([decision 19](DECISIONS.md#19-requests-run-beside-the-keys-not-in-their-way-december-2026)).
 
 ## Files on disk
 
@@ -118,7 +120,9 @@ Files with secrets are written atomically (temporary file, then rename) with mod
   (see [API usage](API_USAGE.md#when-ah-says-slow-down-or-cant-be-reached)).
 - Every request has a timeout: 20 s in general, 8 s for the card, 4 s for the cart total in the app's header and 2 s
   for completion suggestions, so the shell never hangs on the network.
-- Full-screen views restore the terminal on every exit path, including panics, through `Drop`.
+- Full-screen views restore the terminal on every exit path, including panics, through `Drop`. A panic on a
+  request's thread is passed on to the view that waits for it, so it ends the same way.
+- In the app, a slow or unreachable AH never freezes the keys: requests run beside them, and Esc cancels a wait.
 
 ## Platforms
 
